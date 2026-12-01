@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,9 +44,14 @@ def test_stdio_history(tmp_path):
             tools = await first.list_tools()
             assert {t.name for t in tools.tools} == {
                 "read_demo_page", "login_site", "get_run", "open_site", "update_site_address",
+                "atlas_start_task", "atlas_browser_step", "atlas_finish_task",
             }
             login = await call(first, "login_site", {})
             assert login["kind"] == "login" and login["status"] == "blocked" and "配置" in login["reason"]
+            address = "https://login.example.org/account"
+            choose = await call(first, "atlas_start_task", {"login": True, "url": address})
+            assert choose["status"] == "needs_environment" and choose["url"] == address
+            assert "site_name" not in choose and "未指定" in choose["environments"] and "run_id" not in choose
             record = await call(first, "read_demo_page", {"target": "http://127.0.0.1/private?secret=fixture"})
             assert record["status"] == "blocked" and len(record["steps"]) == 2
             assert b"secret=fixture" not in db.read_bytes()
@@ -57,11 +63,36 @@ def test_stdio_history(tmp_path):
     asyncio.run(exercise())
 
 
+def test_incompatible_run_database_explains_version_before_creating_login(tmp_path):
+    """真实 MCP 遇到更新版库时说明版本冲突，既不创建任务也不触碰站点。"""
+    path = tmp_path / "newer.sqlite3"
+    with sqlite3.connect(path) as database:
+        database.execute("PRAGMA user_version=9")
+    original = path.read_bytes()
+
+    async def exercise():
+        """从登录和历史入口验证同一个可操作的版本提示。"""
+        async with atlas_session(path) as session:
+            login = await call(session, "atlas_start_task", {"url": "http://127.0.0.1:1/", "login": True})
+            history = await call(session, "get_run", {"run_id": str(uuid4())})
+            assert login == history
+            assert login["status"] == "error" and "9" in login["reason"] and "3" in login["reason"]
+            assert "权限" not in login["reason"] and "run_id" not in login
+            for name, args in (
+                ("login_site", {}), ("read_demo_page", {}), ("open_site", {"url": "http://127.0.0.1:1/"}),
+                ("update_site_address", {"site_name": "本地验证", "url": "http://127.0.0.1:1/"}),
+            ):
+                assert await call(session, name, args) == login
+
+    asyncio.run(exercise())
+    assert path.read_bytes() == original
+
+
 def test_unexpected_landing_failure_is_terminal_and_retryable(tmp_path, monkeypatch):
     """读取器意外异常时记录脱敏的终态，并允许稍后再次领取同一部署的运行。"""
     from webtest_atlas import __main__ as api
 
-    def interrupted(url):
+    def interrupted(url, **kwargs):
         """模拟第三方驱动把页面中的私密文字带进异常。"""
         raise ValueError("private fixture data")
 
@@ -76,7 +107,7 @@ def test_unexpected_landing_failure_is_terminal_and_retryable(tmp_path, monkeypa
 
 
 def test_open_site_reads_live_page_and_preserves_first_result(tmp_path):
-    """从两个实际 MCP 进程读取一个新站点，换标题后旧运行仍保留此前的观察。"""
+    """从实际 MCP 进程匿名浏览、确认环境并改址，逐条核对这些运行各自的原始证据。"""
     class Site(BaseHTTPRequestHandler):
         """每次请求读取当前标题，站点的内容变化不依赖工具或模型输入。"""
 
@@ -96,18 +127,24 @@ def test_open_site_reads_live_page_and_preserves_first_result(tmp_path):
         url = f"http://127.0.0.1:{server.server_port}/"
 
         async def exercise():
-            """两次从工具入口提交同一目标，并在新的工具进程按旧 ID 取回原结果。"""
+            """在同一个网址重复打开站点，并在新的工具进程中按各次 ID 取回原结果。"""
             db = tmp_path / "records.sqlite3"
             async with atlas_session(db) as first:
+                anonymous = await call(first, "open_site", {"url": url})
+                assert anonymous["status"] == "read" and anonymous["deployment"]["environment"] == "未指定"
                 old = await call(first, "open_site", {"url": url, "environment": "测试"})
                 assert old["status"] == "read", old
                 assert (old["title"], old["marker"]) == ("库存看板", "待盘点")
                 assert old["deployment"]["environment"] == "测试环境"
             Site.title = "新版库存看板"
             async with atlas_session(db) as second:
-                new = await call(second, "open_site", {"url": url, "environment": "测试环境"})
+                new = await call(second, "open_site", {"url": url})
                 assert new["title"] == Site.title and new["run_id"] != old["run_id"]
                 assert new["deployment"] == old["deployment"]
+                conflict = await call(second, "atlas_start_task", {"login": True, "url": url, "environment": "生产"})
+                assert conflict["status"] == "conflict" and "测试环境" in conflict["reason"]
+                assert "run_id" not in conflict
+                assert await call(second, "get_run", {"run_id": anonymous["run_id"]}) == anonymous
                 assert await call(second, "get_run", {"run_id": old["run_id"]}) == old
                 declined = await call(second, "open_site", {"url": url + "?token=sample_secret"})
                 assert declined["status"] == "blocked"

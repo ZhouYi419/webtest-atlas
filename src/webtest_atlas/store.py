@@ -8,15 +8,36 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
+
+
+RUN_STORE_VERSION = 3
+
+
+class RunStoreVersionError(sqlite3.DatabaseError):
+    """报告实际读到的库版本，便于区分宿主版本不符与 SQLite 读写错误。"""
+
+    def __init__(self, version: int):
+        """只公开版本号和恢复方法，版本零也可能是无法识别的旧结构。"""
+        self.version = version
+        detail = f"本机运行库版本为 {version}，当前 Atlas 需要版本 {RUN_STORE_VERSION}。"
+        if version == 0:
+            detail += "运行库尚未就绪或结构无法识别。"
+        super().__init__(detail + "请使用匹配版本的 DSH 宿主重新启动并发起任务。")
 
 
 class SiteSelectionError(Exception):
     """保存可返回对话的站点定位结果，让用户补齐环境或明确改址。"""
 
-    def __init__(self, status: str, site_name: str, reason: str, environments: list[str] | None = None):
-        """只返回名称、原因和必要的环境选项，供对话选择下一步。"""
+    def __init__(self, status: str, site_name: str | None, reason: str, environments: list[str] | None = None,
+                 *, url: str | None = None):
+        """返回当前请求的站名或网址及环境选项，使追问答复能够继续同一目标。"""
         super().__init__(reason)
-        self.result: dict[str, str | list[str]] = {"status": status, "site_name": site_name, "reason": reason}
+        self.result: dict[str, str | list[str]] = {"status": status, "reason": reason}
+        if site_name is not None:
+            self.result["site_name"] = site_name
+        if url is not None:
+            self.result["url"] = url
         if environments is not None:
             self.result["environments"] = environments
 
@@ -91,22 +112,24 @@ def _owner_exited(pid: int, original_stamp: str | None) -> bool:
 class Store:
     """按运行 ID 保存结果，保证状态和步骤在同一事务中可见。"""
 
-    def __init__(self, db_path: Path):
-        """创建当前配置表和运行表，在同一事务内保留已有部署、运行和步骤。"""
+    def __init__(self, db_path: Path, *, initialize: bool = True):
+        """由主宿主准备运行库；私有卡只连接已有文件，业务事务会核对版本。"""
         self.db_path = Path(db_path)
+        if not initialize:
+            self.db_path.stat()
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._transaction() as db:
+        with self._transaction(mode="rwc") as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
-                raise sqlite3.DatabaseError("无法识别运行库版本。")
-            old = version == 0 and db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'"
-            ).fetchone() is not None
-            if old:
-                db.execute("ALTER TABLE steps RENAME TO steps_t001")
-                db.execute("ALTER TABLE runs RENAME TO runs_t001")
+            if version == RUN_STORE_VERSION:
+                return
+            if version == 2:
+                self._create_browser_tables(db)
+                return
+            if version != 0 or db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
+                raise RunStoreVersionError(version)
             db.execute("""
-                CREATE TABLE IF NOT EXISTS deployments (
+                CREATE TABLE deployments (
                     deployment_id TEXT NOT NULL PRIMARY KEY,
                     entry_url TEXT NOT NULL,
                     environment TEXT NOT NULL,
@@ -114,15 +137,19 @@ class Store:
                 )
             """)
             db.execute("""
-                CREATE TABLE IF NOT EXISTS site_entries (
+                CREATE TABLE site_entries (
                     site_name TEXT NOT NULL COLLATE NOCASE,
                     environment TEXT NOT NULL,
                     deployment_id TEXT NOT NULL UNIQUE REFERENCES deployments(deployment_id),
                     PRIMARY KEY (site_name, environment)
                 )
             """)
+            db.execute("""CREATE TABLE entry_environments (
+                entry_url TEXT PRIMARY KEY NOT NULL,
+                deployment_id TEXT NOT NULL UNIQUE REFERENCES deployments(deployment_id)
+            )""")
             db.execute("""
-                CREATE TABLE IF NOT EXISTS runs (
+                CREATE TABLE runs (
                     run_id TEXT PRIMARY KEY NOT NULL,
                     kind TEXT NOT NULL DEFAULT 'read' CHECK (kind IN ('read','login')),
                     status TEXT NOT NULL CHECK (status IN
@@ -142,7 +169,7 @@ class Store:
                 )
             """)
             db.execute("""
-                CREATE TABLE IF NOT EXISTS steps (
+                CREATE TABLE steps (
                     run_id TEXT NOT NULL REFERENCES runs(run_id),
                     seq INTEGER NOT NULL CHECK (seq >= 1),
                     status TEXT NOT NULL CHECK (status IN
@@ -153,34 +180,63 @@ class Store:
                     CHECK ((seq = 1) = (status = 'running'))
                 )
             """)
-            if old:
-                db.execute("""
-                    INSERT INTO runs (run_id, status, reason, title, marker, started_at,
-                                      finished_at, owner_pid, owner_stamp, target_key)
-                    SELECT run_id, status, reason, title, marker, started_at,
-                           finished_at, owner_pid, owner_stamp, target_key FROM runs_t001
-                """)
-                db.execute("""
-                    INSERT INTO steps (run_id, seq, status, detail, recorded_at)
-                    SELECT run_id, seq, status, detail, recorded_at FROM steps_t001
-                """)
-                db.execute("DROP TABLE steps_t001")
-                db.execute("DROP TABLE runs_t001")
             db.execute("""
-                CREATE UNIQUE INDEX IF NOT EXISTS runs_active_target ON runs (target_key)
+                CREATE UNIQUE INDEX runs_active_target ON runs (target_key)
                 WHERE status IN ('running','waiting') AND target_key IS NOT NULL
             """)
-            if version == 0:
-                db.execute("PRAGMA user_version = 1")
+            db.execute("""CREATE TABLE deployment_accounts (
+                account_id TEXT PRIMARY KEY NOT NULL,
+                deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
+                number INTEGER NOT NULL CHECK (number > 0),
+                username BLOB NOT NULL, credentials BLOB, session BLOB,
+                revision INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(deployment_id, account_id), UNIQUE(deployment_id, number)
+            )""")
+            # 旧运行的详情地址、阶段和用途仍由 get_run 展示；新运行的执行状态归 browser_tasks。
+            db.execute("""CREATE TABLE detail_tasks (
+                run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(run_id),
+                deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
+                detail_url TEXT NOT NULL, phase TEXT NOT NULL, purpose TEXT NOT NULL
+            )""")
+            self._create_browser_tables(db)
+
+    @staticmethod
+    def _create_browser_tables(db: sqlite3.Connection) -> None:
+        """追加任务归属、受保护的临时浏览器连接和已验证的方法，保留原运行及步骤。"""
+        db.execute("""CREATE TABLE browser_entries (
+            entry_key TEXT PRIMARY KEY NOT NULL, address BLOB NOT NULL)""")
+        db.execute("""CREATE TABLE browser_tasks (
+            run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(run_id),
+            deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id), session_id TEXT,
+            phase TEXT NOT NULL CHECK(phase IN ('opening','active','acting','input','ready','manual','done')),
+            handle BLOB, observation BLOB, private_fields BLOB, identity BLOB,
+            account_id TEXT, account_number INTEGER, revision INTEGER, new_account INTEGER NOT NULL,
+            login_origin TEXT, need_password INTEGER NOT NULL DEFAULT 0,
+            used_identity INTEGER NOT NULL DEFAULT 0, authenticated INTEGER NOT NULL DEFAULT 0, outcome TEXT,
+            actor_pid INTEGER, actor_stamp TEXT, claim_token TEXT, actions TEXT NOT NULL DEFAULT '[]',
+            FOREIGN KEY(deployment_id,account_id) REFERENCES deployment_accounts(deployment_id,account_id))""")
+        db.execute("CREATE INDEX browser_session_input ON browser_tasks(session_id,phase)")
+        db.execute("""CREATE TABLE query_methods (
+            source_run TEXT PRIMARY KEY NOT NULL REFERENCES browser_tasks(run_id),
+            deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id), account_id TEXT,
+            method TEXT NOT NULL, actions TEXT NOT NULL, verified_at TEXT NOT NULL,
+            FOREIGN KEY(deployment_id,account_id) REFERENCES deployment_accounts(deployment_id,account_id))""")
+        db.execute("CREATE INDEX query_methods_scope ON query_methods(deployment_id,account_id,verified_at)")
+        db.execute(f"PRAGMA user_version = {RUN_STORE_VERSION}")
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
-        """串行提交短事务，使多个工具进程可可靠地写入或核对同一运行。"""
-        with closing(sqlite3.connect(self.db_path, timeout=10)) as db:
+    def _transaction(self, *, mode: Literal["ro", "rw", "rwc"] = "rw") -> Iterator[sqlite3.Connection]:
+        """只读连接不抢写锁；业务读写仅用已就绪的库，建库和升级只在初始化事务中进行。"""
+        uri = self.db_path.absolute().as_uri() + "?mode=" + mode
+        with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys = ON")
             with db:
-                db.execute("BEGIN IMMEDIATE")
+                db.execute("BEGIN" if mode == "ro" else "BEGIN IMMEDIATE")
+                if mode != "rwc":
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
+                    if version != RUN_STORE_VERSION:
+                        raise RunStoreVersionError(version)
                 yield db
 
     def begin_read(self, target_key: str | None) -> tuple[str, bool]:
@@ -193,10 +249,11 @@ class Store:
         with self._transaction() as db:
             return self._begin(db, "login", "login_site", "已收到登录请求，正在核对配置与受保护页面。", owner_pid)
 
-    def begin_site_read(self, entry_url: str, environment: str) -> tuple[str, bool]:
-        """在登记运行的同一事务中识别部署，同一地址的不同环境分别保留历史。"""
+    def begin_site_read(self, entry_url: str, environment: str | None = None) -> tuple[str, bool]:
+        """在登记运行的同一事务中按完整入口找回当前部署，环境未知时才建立匿名归属。"""
         with self._transaction() as db:
-            return self._begin_site(db, self._deployment_id(db, entry_url, environment))
+            deployment = self._resolve_entry(db, entry_url, environment)
+            return self._begin_site(db, deployment["deployment_id"])
 
     def prepare_named_read(
         self, site_name: str, environment: str | None = None, entry_url: str | None = None,
@@ -207,7 +264,7 @@ class Store:
             if current is None:
                 if entry_url is None:
                     raise SiteSelectionError("not_found", site_name, "没有找到这个站点配置，请提供站点地址和环境。")
-                deployment_id = self._bind_site(db, site_name, environment or "未指定", entry_url)
+                deployment_id = self._bind_site(db, site_name, environment, entry_url)["deployment_id"]
             else:
                 if entry_url is not None and entry_url != current["entry_url"]:
                     raise SiteSelectionError("conflict", site_name, "此站点环境已配置其他地址。如需改址，请明确要求更新。")
@@ -223,52 +280,100 @@ class Store:
             if current is None:
                 raise SiteSelectionError("not_found", site_name, "没有找到可更新的站点配置，请核对名称和环境。")
             if current["entry_url"] != entry_url:
-                self._bind_site(db, current["site_name"], current["environment"], entry_url)
-            return {"status": "updated", "site_name": current["site_name"], "environment": current["environment"],
+                # 只释放指定名称；新址发生冲突时，事务会恢复原绑定。
+                db.execute("DELETE FROM site_entries WHERE deployment_id=?", (current["deployment_id"],))
+                target = self._bind_site(db, current["site_name"], current["environment"], entry_url)
+            else:
+                target = current
+            return {"status": "updated", "site_name": current["site_name"], "environment": target["environment"],
                     "previous_url": current["entry_url"], "entry_url": entry_url}
 
     @staticmethod
+    def _current_entry(db: sqlite3.Connection, entry_url: str) -> sqlite3.Row | None:
+        """只按完整网址读取当前确认的部署，匿名观察本身不会建立这个关联。"""
+        return db.execute("""SELECT d.* FROM entry_environments e JOIN deployments d USING(deployment_id)
+                             WHERE e.entry_url=?""", (entry_url,)).fetchone()
+
     def _find_site(
-        db: sqlite3.Connection, site_name: str, environment: str | None, known_url: str | None = None,
+        self, db: sqlite3.Connection, site_name: str, environment: str | None, known_url: str | None = None,
     ) -> sqlite3.Row | None:
-        """按名称和可选环境查配置；省略环境时允许用已给出的读取地址匹配唯一候选。"""
-        candidates = db.execute("""
-            SELECT s.site_name, s.environment, s.deployment_id, d.entry_url
-            FROM site_entries s JOIN deployments d ON d.deployment_id = s.deployment_id
-            WHERE s.site_name = ? AND (? IS NULL OR s.environment = ?) ORDER BY s.environment
-        """, (site_name, environment, environment)).fetchall()
-        if len(candidates) <= 1:
-            return candidates[0] if candidates else None
-        matches = [row for row in candidates if row["entry_url"] == known_url]
-        if len(matches) == 1:
-            return matches[0]
-        raise SiteSelectionError("ambiguous", site_name, "这个站点有多个环境，请选择本次使用的环境。",
-                                 [row["environment"] for row in candidates])
+        """按站名和环境查配置；已给出的完整网址可定位同名站点的具体环境。"""
+        if known_url and not environment:
+            current = self._current_entry(db, known_url)
+            if current:
+                environment = current["environment"]
+        rows = db.execute("""SELECT s.site_name,d.* FROM site_entries s JOIN deployments d USING(deployment_id)
+            LEFT JOIN entry_environments e ON e.entry_url=d.entry_url
+            WHERE s.site_name=? AND (e.deployment_id=d.deployment_id OR (e.entry_url IS NULL AND d.environment='未指定'))
+            ORDER BY s.environment""", (site_name,)).fetchall()
+        if environment:
+            requested = [row for row in rows if row["environment"] == environment]
+            if requested or environment != "未指定":
+                rows = requested
+        matches = [row for row in rows if row["entry_url"] == known_url] or rows
+        if len(matches) > 1:
+            raise SiteSelectionError("ambiguous", site_name, "这个站点有多个环境，请选择本次使用的环境。",
+                                     [row["environment"] for row in matches], url=known_url)
+        return matches[0] if matches else None
 
-    @staticmethod
-    def _deployment_id(db: sqlite3.Connection, entry_url: str, environment: str) -> str:
-        """复用地址和环境对应的部署编号；已存在的部署永远保留原地址。"""
-        db.execute("""
-            INSERT INTO deployments (deployment_id, entry_url, environment) VALUES (?, ?, ?)
-            ON CONFLICT (entry_url, environment) DO NOTHING
-        """, (str(uuid.uuid4()), entry_url, environment))
-        return db.execute("""
-            SELECT deployment_id FROM deployments WHERE entry_url = ? AND environment = ?
-        """, (entry_url, environment)).fetchone()["deployment_id"]
+    def _resolve_entry(self, db: sqlite3.Connection, entry_url: str, environment: str | None,
+                       site_name: str | None = None, *, login: bool = False, request_url: str | None = None) -> sqlite3.Row:
+        """按当前网址归属分配部署，只在尚未确认环境的登录请求中要求补选。"""
+        current = self._current_entry(db, entry_url)
+        if current:
+            if environment in (None, "未指定", current["environment"]):
+                return current
+            if current["environment"] != "未指定":
+                raise SiteSelectionError("conflict", site_name,
+                                         f"这个完整入口已登记为{current['environment']}，请核对环境或提供对应地址。", url=entry_url)
+        elif login and environment is None:
+            raise SiteSelectionError("needs_environment", site_name, "请为本次登录选择环境，也可以填写环境名称或选择未指定。",
+                                     ["生产环境", "测试环境", "开发环境", "预发环境", "未指定"], url=request_url or entry_url)
 
-    def _bind_site(self, db: sqlite3.Connection, site_name: str, environment: str, entry_url: str) -> str:
-        """绑定当前配置，若目标部署已分配给另一名称则整笔写入回滚。"""
-        deployment_id = self._deployment_id(db, entry_url, environment)
-        occupied = db.execute("""
-            SELECT 1 FROM site_entries WHERE deployment_id = ? AND site_name != ?
-        """, (deployment_id, site_name)).fetchone()
-        if occupied is not None:
+        label = environment or "未指定"
+        # 匿名观察可以重复使用未指定部署。给入口指定真实环境时，另建部署以隔离两个环境的账号。
+        row = None
+        if label == "未指定":
+            row = db.execute("SELECT * FROM deployments WHERE entry_url=? AND environment='未指定'",
+                             (entry_url,)).fetchone()
+        if row is None:
+            row = db.execute("INSERT INTO deployments (deployment_id,entry_url,environment) VALUES(?,?,?) RETURNING *",
+                             (str(uuid.uuid4()), entry_url, label)).fetchone()
+        if label == "未指定" and not login:
+            return row
+
+        db.execute("""INSERT INTO entry_environments(entry_url,deployment_id) VALUES(?,?)
+                      ON CONFLICT(entry_url) DO UPDATE SET deployment_id=excluded.deployment_id""",
+                   (entry_url, row["deployment_id"]))
+        if label != "未指定":
+            # 此网址的未指定站名随当前归属补全；若同名环境已指向别处，整笔事务回滚。
+            try:
+                db.execute("""UPDATE site_entries SET environment=?, deployment_id=?
+                              WHERE deployment_id=(SELECT deployment_id FROM deployments
+                                                   WHERE entry_url=? AND environment='未指定')""",
+                           (label, row["deployment_id"], entry_url))
+            except sqlite3.IntegrityError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+                    raise
+                raise SiteSelectionError("conflict", site_name, "此站点环境已配置其他地址。如需改址，请明确要求更新。") from None
+        return row
+
+    def _bind_site(self, db: sqlite3.Connection, site_name: str, environment: str | None, entry_url: str,
+                   *, login: bool = False) -> sqlite3.Row:
+        """在同一事务中确定网址归属并登记站名，拒绝占用其他名称或已登记的站点环境。"""
+        target = self._resolve_entry(db, entry_url, environment, site_name, login=login)
+        occupied = db.execute("SELECT site_name FROM site_entries WHERE deployment_id=? AND site_name!=?",
+                              (target["deployment_id"], site_name)).fetchone()
+        if occupied:
             raise SiteSelectionError("conflict", site_name, "此地址和环境已绑定到另一个站点名称，请核对地址。")
-        db.execute("""
-            INSERT INTO site_entries (site_name, environment, deployment_id) VALUES (?, ?, ?)
-            ON CONFLICT (site_name, environment) DO UPDATE SET deployment_id = excluded.deployment_id
-        """, (site_name, environment, deployment_id))
-        return deployment_id
+        current = db.execute("SELECT deployment_id FROM site_entries WHERE site_name=? AND environment=?",
+                             (site_name, target["environment"])).fetchone()
+        if current and current["deployment_id"] != target["deployment_id"]:
+            raise SiteSelectionError("conflict", site_name, "此站点环境已配置其他地址。如需改址，请明确要求更新。")
+        if not current:
+            db.execute("INSERT INTO site_entries (site_name,environment,deployment_id) VALUES(?,?,?)",
+                       (site_name, target["environment"], target["deployment_id"]))
+        return target
 
     def _begin_site(self, db: sqlite3.Connection, deployment_id: str) -> tuple[str, bool]:
         """按实际部署领取站点读取，使名称调用和直接给地址的调用共享同一活跃运行。"""
@@ -355,6 +460,9 @@ class Store:
             return False
         action = "登录" if owner["kind"] == "login" else "读取"
         self._finish(db, owner["run_id"], "error", f"{action}进程已中断。请重新发起{action}。", None, None)
+        db.execute("UPDATE detail_tasks SET phase='done' WHERE run_id=?", (owner["run_id"],))
+        db.execute("""UPDATE browser_tasks SET phase='done',handle=NULL,identity=NULL,private_fields=NULL,
+                   observation=NULL WHERE run_id=?""", (owner["run_id"],))
         return True
 
     def get(self, run_id: str) -> dict | None:
@@ -370,7 +478,9 @@ class Store:
             row = db.execute(
                 """SELECT r.run_id, r.kind, r.status, r.reason, r.title, r.marker, r.started_at, r.finished_at,
                           d.deployment_id, d.entry_url, d.environment
-                   FROM runs r LEFT JOIN deployments d ON d.deployment_id = r.target_key
+                   FROM runs r LEFT JOIN detail_tasks t ON t.run_id = r.run_id
+                   LEFT JOIN browser_tasks b ON b.run_id = r.run_id
+                   LEFT JOIN deployments d ON d.deployment_id = COALESCE(b.deployment_id, t.deployment_id, r.target_key)
                    WHERE r.run_id = ?""",
                 (run_id,),
             ).fetchone()
@@ -378,8 +488,17 @@ class Store:
                 "SELECT seq, status, detail, recorded_at FROM steps WHERE run_id = ? ORDER BY seq",
                 (run_id,),
             ).fetchall()
+            task = db.execute("SELECT detail_url, phase, purpose FROM detail_tasks WHERE run_id=?", (run_id,)).fetchone()
+            browser = db.execute("SELECT phase,authenticated,outcome FROM browser_tasks WHERE run_id=?", (run_id,)).fetchone()
         record = dict(row)
         deployment = {key: record.pop(key) for key in ("deployment_id", "entry_url", "environment")}
         if deployment["deployment_id"] is not None:
             record["deployment"] = deployment
+        if task:
+            record.update(kind=task["purpose"], needs_account_input=task["phase"] == "input")
+            key = "detail_url" if task["purpose"] == "detail" else "target_url"
+            record[key] = task["detail_url"]
+        if browser:
+            record.update(kind="browser_task", needs_account_input=browser["phase"] == "input",
+                          authenticated=bool(browser["authenticated"]), outcome=browser["outcome"])
         return {**record, "steps": [dict(step) for step in steps]}

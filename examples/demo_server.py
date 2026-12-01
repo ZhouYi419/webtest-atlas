@@ -23,7 +23,8 @@ COOKIE_NAME = "atlas_demo_session"
 class DemoServer(ThreadingHTTPServer):
     """为一个合成账号保存服务端会话，实例重启后旧会话立即失效。"""
 
-    def __init__(self, address, mode: str, lifetime: int, account: str, password: str):
+    def __init__(self, address, mode: str, lifetime: int, account: str, password: str,
+                 other_account: str = "", other_password: str = ""):
         """指定合成账号、会话有效秒数，以及正常、人工确认或权限不足的验收模式。"""
         if mode not in {"normal", "challenge", "forbidden"} or lifetime < 1:
             raise ValueError("示例站模式无效，或会话秒数小于 1。")
@@ -33,32 +34,42 @@ class DemoServer(ThreadingHTTPServer):
         self.lifetime = lifetime
         self.account = account
         self.password = password
-        self.sessions: dict[str, tuple[float, str]] = {}
+        self.accounts = {account: password}
+        if other_account and other_password and other_account != account:
+            self.accounts[other_account] = other_password
+        self.sessions: dict[str, tuple[float, str, str]] = {}
         self.lock = threading.Lock()
         super().__init__(address, DemoHandler)
 
-    def issue_session(self, state: str, previous: str, *, confirm: bool = False) -> str | None:
+    def issue_session(self, state: str, previous: str, *, confirm: bool = False, account: str = "") -> str | None:
         """生成随机会话；人工确认在同一把锁内核验并换掉一次有效的待确认会话。"""
         token = secrets.token_urlsafe(32)
         now = time.monotonic()
         with self.lock:
-            for key, (deadline, _) in list(self.sessions.items()):
+            for key, (deadline, _, _) in list(self.sessions.items()):
                 if deadline <= now:
                     del self.sessions[key]
-            if confirm and self.sessions.get(previous, (0, ""))[1] != "pending":
+            prior = self.sessions.get(previous, (0, "", ""))
+            if confirm and prior[1] != "pending":
                 return None
             self.sessions.pop(previous, None)
-            self.sessions[token] = (now + self.lifetime, state)
+            self.sessions[token] = (now + self.lifetime, state, (prior[2] if confirm else account) or self.account)
         return token
 
     def session_state(self, token: str) -> str:
         """按服务端时钟核验 Cookie，只返回有效会话的状态。"""
         with self.lock:
-            deadline, state = self.sessions.get(token, (0, ""))
+            deadline, state, _ = self.sessions.get(token, (0, "", ""))
             if deadline <= time.monotonic():
                 self.sessions.pop(token, None)
                 return ""
             return state
+
+    def session_account(self, token: str) -> str:
+        """仅从仍有效的服务端会话确定详情显示的合成账号。"""
+        with self.lock:
+            deadline, state, account = self.sessions.get(token, (0, "", ""))
+            return account if state == "active" and deadline > time.monotonic() else ""
 
 
 class DemoHandler(BaseHTTPRequestHandler):
@@ -119,7 +130,7 @@ class DemoHandler(BaseHTTPRequestHandler):
             self.respond(HTTPStatus.OK, PUBLIC_PAGE.read_bytes())
         elif self.path == "/login":
             self.login_form()
-        elif self.path in {"/app", "/challenge"}:
+        elif self.path in {"/app", "/challenge", "/requests/demo-001"}:
             state = self.server.session_state(self.cookie_token())
             if not state:
                 self.respond(HTTPStatus.FOUND, location="/login")
@@ -134,7 +145,11 @@ class DemoHandler(BaseHTTPRequestHandler):
             elif self.server.mode == "forbidden":
                 self.page("权限不足", "<p>此账号没有查看申请列表的权限。</p>", HTTPStatus.FORBIDDEN)
             else:
-                self.page("申请列表", f'<p>当前账号 <strong id="account">{escape(self.server.account)}</strong></p>')
+                account = self.server.session_account(self.cookie_token())
+                title = "申请列表"
+                if self.path == "/requests/demo-001":
+                    title = "申请详情 · 经办视图" if account == self.server.account else "申请详情 · 复核视图"
+                self.page(title, f'<p>当前账号 <strong id="account">{escape(account)}</strong></p>')
         else:
             self.respond(HTTPStatus.NOT_FOUND)
 
@@ -159,8 +174,8 @@ class DemoHandler(BaseHTTPRequestHandler):
         if self.path == "/login":
             user = fields.get("username", [])
             password = fields.get("password", [])
-            if (user != [self.server.account] or len(password) != 1 or
-                    not hmac.compare_digest(password[0].encode(), self.server.password.encode())):
+            if (len(user) != 1 or user[0] not in self.server.accounts or len(password) != 1 or
+                    not hmac.compare_digest(password[0].encode(), self.server.accounts[user[0]].encode())):
                 self.login_form(invalid=True)
                 return
             state = "pending" if self.server.mode == "challenge" else "active"
@@ -169,7 +184,8 @@ class DemoHandler(BaseHTTPRequestHandler):
                 self.respond(HTTPStatus.FOUND, location="/login")
                 return
             state = "active"
-        token = self.server.issue_session(state, previous, confirm=self.path == "/challenge")
+        token = self.server.issue_session(state, previous, confirm=self.path == "/challenge",
+                                         account=user[0] if self.path == "/login" else "")
         if token is None:
             self.respond(HTTPStatus.FOUND, location="/login")
             return
@@ -184,5 +200,7 @@ if __name__ == "__main__":
         int(os.getenv("WEBTEST_ATLAS_DEMO_SESSION_SECONDS", "3600")),
         os.getenv("WEBTEST_ATLAS_DEMO_ACCOUNT", DEMO_ACCOUNT),
         os.getenv("WEBTEST_ATLAS_DEMO_PASSWORD", DEMO_PASSWORD),
+        os.getenv("WEBTEST_ATLAS_DEMO_OTHER_ACCOUNT", ""),
+        os.getenv("WEBTEST_ATLAS_DEMO_OTHER_PASSWORD", ""),
     ) as server:
         server.serve_forever()

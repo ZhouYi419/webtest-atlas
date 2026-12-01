@@ -87,9 +87,9 @@ class StoreTests(unittest.TestCase):
         self.assertNotEqual(next_run, run_id)
 
     def test_site_reads_keep_their_deployment_and_evidence(self):
-        """同名环境、同址不同环境和同一部署的历史证据在重开数据库后均能区分。"""
+        """不同入口的环境和旧证据在重开数据库后仍可区分，同一入口复用已登记的环境。"""
         targets = [("https://a.example/", "测试环境"), ("https://b.example/", "测试环境"),
-                   ("https://a.example/", "生产环境")]
+                   ("https://a.example/prod", "生产环境")]
         run_ids = []
         for target in targets:
             run_id, owner = self.store.begin_site_read(*target)
@@ -106,17 +106,19 @@ class StoreTests(unittest.TestCase):
         reopened.finish(latest_id, "read", "已打开新版。", "第二版", "公告")
         self.assertEqual(reopened.get(latest_id)["deployment"], deployments[0])
         self.assertEqual(reopened.get(run_ids[0])["title"], "第一版")
+        next_id, _ = reopened.begin_site_read(targets[0][0])
+        self.assertEqual(reopened.get(next_id)["deployment"], deployments[0])
+        with self.assertRaises(SiteSelectionError) as conflict:
+            reopened.begin_site_read(targets[0][0], "生产环境")
+        self.assertEqual(conflict.exception.result["status"], "conflict")
 
-    def test_name_reuses_old_deployment_and_changes_only_future_reads(self):
+    def test_name_reuses_unnamed_deployment_and_changes_only_future_reads(self):
         """给此前的匿名部署命名，换址后不同进程仍可复查原运行并按名访问新地址。"""
         old_url, new_url = "https://first.example/", "https://second.example/portal"
         env = "测试环境"
         first, _ = self.store.begin_site_read(old_url, env)
         self.store.finish(first, "read", "首页已读取。", "原首页", "新闻")
         history = self.store.get(first)
-        # 模拟此前版本生成的数据库，其中有部署和历史，但还没有命名配置表。
-        with closing(sqlite3.connect(self.path)) as db:
-            db.execute("DROP TABLE site_entries")
         session = Store(self.path)
         anonymous, _ = session.begin_site_read(old_url, env)
         self.assertEqual(session.prepare_named_read("Aweb", env, old_url), (anonymous, False, old_url))
@@ -156,6 +158,7 @@ class StoreTests(unittest.TestCase):
             (self.store.prepare_named_read, ("Aweb", test, "https://new.example/"), "conflict"),
             (self.store.prepare_named_read, ("Other", test, a_test), "conflict"),
             (self.store.update_site_address, ("Aweb", test, b_test), "conflict"),
+            (self.store.update_site_address, ("Aweb", test, a_prod), "conflict"),
             (self.store.prepare_named_read, ("Aweb", "预发布"), "not_found"),
             (self.store.update_site_address, ("Aweb", "预发布", a_test), "not_found"),
             (self.store.update_site_address, ("Other", None, a_test), "not_found"),
@@ -187,6 +190,17 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM site_entries").fetchone()[0], 2)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 2)
 
+    def test_competing_environments_cannot_claim_one_new_url(self):
+        """同时用两个明确环境登记一个新网址时，事务只保留赢家，冲突请求不写运行。"""
+        url = "https://concurrent.example.org/login"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(self.store.begin_site_read, url, env) for env in ("生产环境", "测试环境")]
+        winners = [attempt.result() for attempt in attempts if not attempt.exception()]
+        conflicts = [attempt.exception() for attempt in attempts if attempt.exception()]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual([error.result["status"] for error in conflicts], ["conflict"])
+        self.assertEqual(self.store.begin_site_read(url), (winners[0][0], False))
+
     def test_failed_initial_receipt_rolls_back_new_site_binding(self):
         """运行开始步骤不能写入时，配置和部署一同回滚，仍可用原始请求重试。"""
         url = "https://retry.example/"
@@ -204,15 +218,17 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(self.store.prepare_named_read("A", None, url)[1])
 
     def test_open_requires_current_schema(self):
-        """缺少目标键时打开失败，验证初始化不会改写已有表结构。"""
+        """存在不完整的同版本库时，读取应失败并保留指定文件原貌。"""
         with closing(sqlite3.connect(self.path)) as db:
-            db.execute("DROP INDEX runs_active_target")
-            db.execute("ALTER TABLE runs DROP COLUMN target_key")
-        with self.assertRaisesRegex(sqlite3.OperationalError, "target_key"):
-            Store(self.path)
-        with closing(sqlite3.connect(self.path)) as db:
-            columns = [row[1] for row in db.execute("PRAGMA table_info(runs)")]
-            self.assertNotIn("target_key", columns)
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+        path = self.path.parent / "incomplete.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY)")
+            db.execute(f"PRAGMA user_version={version}")
+        original = path.read_bytes()
+        with self.assertRaises(sqlite3.DatabaseError):
+            Store(path).get("fixture")
+        self.assertEqual(path.read_bytes(), original)
 
     def test_only_recovers_after_owner_process_has_exited(self):
         """历史查询和同目标重试都保留活进程，进程退出后各自补记中断。"""
@@ -265,25 +281,18 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([step["status"] for step in record["steps"]], ["running", "waiting", "authenticated"])
         self.assertTrue(self.store.begin_login()[1])
 
-    def test_upgrade_preserves_read_history_and_step_sequence(self):
-        """打开此前交付的两步数据结构，原编号和证据保留，升级后可写登录。"""
-        path = self.path.parent / "t001.sqlite3"
-        with closing(sqlite3.connect(path)) as db:
-            db.executescript("""
-                CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT, reason TEXT, title TEXT,
-                    marker TEXT, started_at TEXT, finished_at TEXT, owner_pid INTEGER,
-                    owner_stamp TEXT, target_key TEXT);
-                CREATE UNIQUE INDEX runs_active_target ON runs (target_key) WHERE status = 'running';
-                CREATE TABLE steps (run_id TEXT REFERENCES runs(run_id), seq INTEGER CHECK (seq IN (1,2)),
-                    status TEXT, detail TEXT, recorded_at TEXT, PRIMARY KEY(run_id,seq));
-                INSERT INTO runs VALUES ('fixture','read','已读取','标题','标志','t1','t2',1,NULL,NULL);
-                INSERT INTO steps VALUES ('fixture',1,'running','原开始证据','t1'),('fixture',2,'read','原结果','t2');
-            """)
-        upgraded = Store(path)
-        original = upgraded.get("fixture")
-        self.assertEqual((original["marker"], original["finished_at"]), ("标志", "t2"))
-        self.assertEqual([s["detail"] for s in original["steps"]], ["原开始证据", "原结果"])
-        run_id, _ = upgraded.begin_login()
-        upgraded.wait_for_user(run_id)
-        upgraded.finish(run_id, "authenticated", "已核对。")
-        self.assertEqual(Store(path).get("fixture"), original)
+    def test_existing_database_with_an_unsupported_version_is_left_untouched(self):
+        """指定含有数据的非当前版本运行库时明确报错，原文件保持字节一致。"""
+        for version in (0, 1, 99):
+            with self.subTest(version=version):
+                path = self.path.parent / f"unsupported-{version}.sqlite3"
+                with closing(sqlite3.connect(path)) as db:
+                    db.executescript("""
+                        CREATE TABLE runs (run_id TEXT PRIMARY KEY, title TEXT);
+                        INSERT INTO runs VALUES ('fixture', '保留原证据');
+                    """)
+                    db.execute(f"PRAGMA user_version={version}")
+                original = path.read_bytes()
+                with self.assertRaises(sqlite3.DatabaseError):
+                    Store(path)
+                self.assertEqual(path.read_bytes(), original)

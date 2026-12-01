@@ -5,14 +5,18 @@ import os
 import re
 import sqlite3
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 from mcp.server.fastmcp import FastMCP
 
 from .browser import PageFailure, read_page
+from . import browser_tasks
+from .agent_browser import BrowserTaskError
+from .site_config import SiteConfigError
 from .landing import canonical_entry, read_landing
 from .login import start_login
-from .store import SiteSelectionError, Store
+from .store import RunStoreVersionError, SiteSelectionError, Store
 
 
 mcp = FastMCP("atlas")
@@ -77,6 +81,8 @@ async def read_demo_page(target: str | None = None) -> dict:
     try:
         # Playwright 同步驱动须在 DSH 所用的异步事件循环之外运行。
         return await asyncio.to_thread(run_read, target)
+    except RunStoreVersionError as exc:
+        return {"status": "error", "reason": str(exc)}
     except (sqlite3.Error, OSError):
         return {"status": "error", "reason": "无法读写运行库。请核对数据库结构、目录权限与剩余空间后重试。"}
 
@@ -109,7 +115,7 @@ def run_open_site(url: str | None, environment: str | None, site_name: str | Non
             site_name = checked_site_name(site_name)
             run_id, execute, entry = store.prepare_named_read(site_name, label, entry)
         elif entry is not None:
-            run_id, execute = store.begin_site_read(entry, label or "未指定")
+            run_id, execute = store.begin_site_read(entry, label)
         else:
             return {"status": "blocked", "reason": "请给出网址，或已记住的站点名。"}
     except SiteSelectionError as exc:
@@ -131,7 +137,7 @@ def run_open_site(url: str | None, environment: str | None, site_name: str | Non
             if page["marker"]:
                 detail += f" 可见标题「{page['marker']}」。"
             if page["password_field"]:
-                detail += " 页面上有可见的密码输入框。"
+                detail += " 页面上有可见的密码输入框。本次仅读取公开内容，如需登录可直接要求登录此站点。"
             store.finish(run_id, "read", detail, title=page["title"], marker=page["marker"])
     result = store.get(run_id)
     if result is None:
@@ -144,8 +150,67 @@ async def open_site(url: str | None = None, environment: str | None = None, site
     """按网址匿名打开首页。用户给站点名时一并记住；按已知名称打开时仅传 site_name，可附 environment。"""
     try:
         return await asyncio.to_thread(run_open_site, url, environment, site_name)
+    except RunStoreVersionError as exc:
+        return {"status": "error", "reason": str(exc)}
     except (sqlite3.Error, OSError):
         return {"status": "error", "reason": "站点记录读写失败。请核对本机运行库、目录权限及剩余空间。"}
+
+
+async def browser_call(function, *args, **kwargs) -> dict:
+    """把阻塞的浏览器 I/O 移出 MCP 事件循环，限制向对话公开的错误内容。"""
+    try:
+        return await asyncio.to_thread(function, open_store(), *args, **kwargs)
+    except RunStoreVersionError as exc:
+        return {"status": "error", "reason": str(exc)}
+    except SiteSelectionError as exc:
+        return {**exc.result, **({"run_id": args[0]} if function is browser_tasks.step_task else {})}
+    except (BrowserTaskError, SiteConfigError, PageFailure) as exc:
+        if function in {browser_tasks.step_task, browser_tasks.finish_task}:
+            record = open_store().get(args[0])
+            if record and record["finished_at"]:
+                return record
+            return {"run_id": args[0], "status": "needs_attention", "reason": str(exc)}
+        return {"status": "needs_attention", "reason": str(exc)}
+    except (sqlite3.Error, OSError):
+        return {"status": "error", "reason": "本机未能访问浏览器或保存运行，请按原运行编号查看步骤。"}
+
+
+@mcp.tool()
+async def atlas_start_task(url: str | None = None, site_name: str | None = None, environment: str | None = None,
+                           login: bool = False, new_account: bool = False, account_number: int | None = None,
+                           previous_run_id: str | None = None,
+                           login_method: Literal["verification_code"] | None = None) -> dict:
+    """登录传 login=true。密码登录省略 login_method，验证码登录传 verification_code。用户明说的环境随目标传入。同一对话重试可只用 previous_run_id 指定原部署。"""
+    if login_method and not login:
+        return {"status": "blocked", "reason": "验证码登录需要同时指定 login=true。"}
+    try:
+        site_name = checked_site_name(site_name) if site_name else None
+        environment = environment_label(environment)
+    except ValueError as exc:
+        return {"status": "blocked", "reason": str(exc)}
+    return await browser_call(browser_tasks.start_task, url, site_name, environment, login, new_account, account_number,
+                              previous_run_id=previous_run_id, login_method=login_method)
+
+
+@mcp.tool()
+async def atlas_browser_step(run_id: str, action: str, ref: str | None = None, value: str | None = None,
+                             tab: int | None = None, username_ref: str | None = None,
+                             password_ref: str | None = None, environment: str | None = None) -> dict:
+    """操作原浏览器并返回新观察。credentials 指定所见登录字段引用。confirm_login 以 value 引用受保护页面原文。"""
+    try:
+        environment = environment_label(environment)
+    except ValueError as exc:
+        return {"status": "blocked", "reason": str(exc)}
+    return await browser_call(browser_tasks.step_task, run_id, action, ref, value, tab, username_ref, password_ref, environment)
+
+
+@mcp.tool()
+async def atlas_finish_task(run_id: str, outcome: str, evidence: str | list[str], method: str | None = None,
+                            auth_evidence: str | None = None) -> dict:
+    """以最近页面原文结束。outcome 为 found/empty/denied/invalid_credentials/mismatch/authenticated/blocked。证据可用字符串数组。成功查询请提供通用方法。"""
+    record = await browser_call(browser_tasks.finish_task, run_id, outcome, evidence, method, auth_evidence)
+    # 结束时只返回本次结论；历史详情由 get_run 按需查询，避免再次发送整段操作过程。
+    return {key: value for key, value in record.items() if key != "steps"}
 
 
 @mcp.tool()
@@ -156,6 +221,8 @@ def update_site_address(site_name: str, url: str, environment: str | None = None
         label = environment_label(environment)
         entry = canonical_entry(url)
         return open_store().update_site_address(name, label, entry)
+    except RunStoreVersionError as exc:
+        return {"status": "error", "reason": str(exc)}
     except SiteSelectionError as exc:
         return exc.result
     except (PageFailure, ValueError) as exc:
@@ -170,6 +237,8 @@ async def login_site() -> dict:
     try:
         store = open_store()
         return await asyncio.to_thread(start_login, store)
+    except RunStoreVersionError as exc:
+        return {"status": "error", "reason": str(exc)}
     except (sqlite3.Error, OSError, RuntimeError):
         return {"status": "error", "reason": "无法启动登录任务。请核对本机环境、运行库与目录权限后重试。"}
 
@@ -183,6 +252,8 @@ def get_run(run_id: str) -> dict:
         return {"status": "invalid_id", "reason": "运行 ID 格式有误，请复制读取结果中的完整 ID。"}
     try:
         record = open_store().get(key)
+    except RunStoreVersionError as exc:
+        return {"status": "error", "reason": str(exc)}
     except (sqlite3.Error, OSError):
         return {"status": "error", "reason": "无法查询运行库。请核对数据库结构、目录权限与剩余空间后重试。"}
     if record is None:

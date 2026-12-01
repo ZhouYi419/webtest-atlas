@@ -1,7 +1,9 @@
 """通过真实 Chromium 和合成站的服务端会话核对登录、人工确认和请求范围。"""
 
+import json
 from dataclasses import replace
 from threading import Thread
+from time import sleep
 from types import SimpleNamespace
 from urllib.parse import parse_qs
 
@@ -49,6 +51,297 @@ def site(monkeypatch):
 def no_challenge():
     """没有开启挑战的用例不能进入人工等待状态。"""
     pytest.fail("意外触发人工验证")
+
+
+def test_login_page_discovers_and_reuses_actual_destination(site, monkeypatch):
+    """重新打开登录页后允许同源脚本慢于单次操作，核对实际落点并复用有效凭据。"""
+    profile, _, posts = site
+    destination = profile.config.protected_url
+    profile.action_url = profile.config.login_url
+    profile.config = replace(profile.config, protected_url=None, read_paths=())
+    gets = []
+    original_get = DemoHandler.do_GET
+    monkeypatch.setattr(login_browser, "_ACTION_MS", 1500)
+
+    def assets_and_form(handler):
+        """登录页从同源脚本生成表单，确保认证时也能加载匿名发现时需要的资源。"""
+        gets.append(handler.path)
+        if handler.path == "/login":
+            content_type = "text/html"
+            body = b'<script src="/static/login.js?v=1"></script>'
+        elif handler.path == "/static/login.js?v=1":
+            sleep(1.8)
+            content_type = "application/javascript"
+            body = (b'setTimeout(() => document.body.insertAdjacentHTML("beforeend", \'<form method="post" action="/login">'
+                    b'<input id="username" name="username"><input type="password" id="password" name="password">'
+                    b'<button type="submit">Login</button></form>\'), 1800);')
+        else:
+            return original_get(handler)
+        handler.send_response(200)
+        handler.send_header("Content-Type", content_type)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    monkeypatch.setattr(DemoHandler, "do_GET", assets_and_form)
+    evidence = {}
+    assert "首次登录" in execute_login(profile, no_challenge, evidence=evidence)
+    assert evidence["checkpoint_url"] == destination and evidence["marker"] == "申请列表"
+    assert posts == ["/login"] and "/static/login.js?v=1" in gets
+    profile.config = replace(profile.config, protected_url=evidence["checkpoint_url"])
+    assert "复用" in execute_login(profile, no_challenge, evidence={})
+    assert posts == ["/login"]
+
+
+def test_dynamic_checkpoint_rejects_publicly_identical_account(site, monkeypatch):
+    """站点即使在提交后跳转成功，匿名也能看到该身份时仍然不能保存会话。"""
+    profile, _, posts = site
+    profile.action_url = profile.config.login_url
+    profile.config = replace(profile.config, protected_url=None, read_paths=())
+    original_get = DemoHandler.do_GET
+
+    def public_account(handler):
+        """登录后跳转的页面同时对匿名访问者展示同一合成账号。"""
+        if handler.path == "/app":
+            handler.page("公开资料", f'<span id="account">{DEMO_ACCOUNT}</span>')
+        else:
+            original_get(handler)
+
+    monkeypatch.setattr(DemoHandler, "do_GET", public_account)
+    with pytest.raises(PageFailure) as error:
+        execute_login(profile, no_challenge, evidence={})
+    assert error.value.code == "public_checkpoint" and posts == ["/login"] and profile.load_state() is None
+
+
+@pytest.mark.parametrize("feedback,expected", [
+    ("账号或密码错误。", "invalid_credentials"), ("验证码错误。", "checkpoint_missing"),
+    ("密码已过期", "checkpoint_missing"),
+])
+def test_login_html_feedback_requires_explicit_password_rejection(site, monkeypatch, feedback, expected):
+    """HTTP 200 的表单拒绝密码时可重试；验证码失败和密码到期保留为未确认结果。"""
+    profile, _, _ = site
+    profile.action_url = profile.config.login_url
+    profile.config = replace(profile.config, protected_url=None, read_paths=(), invalid_selector="")
+    submitted = []
+
+    def reject_with_form(handler):
+        """模拟后台保留登录页并在可见提示中告知此次提交结果。"""
+        submitted.append(handler.path)
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        handler.page("登录", f'<p role="alert">{feedback}</p><form action="/login" method="post">'
+                     '<input name="username"><input type="password" name="password"><button>登录</button></form>')
+
+    monkeypatch.setattr(DemoHandler, "do_POST", reject_with_form)
+    monkeypatch.setattr(login_browser, "_ACTION_MS", 1800)
+    with pytest.raises(PageFailure) as error:
+        execute_login(profile, no_challenge, evidence={})
+    assert error.value.code == expected and submitted == ["/login"] and profile.load_state() is None
+
+
+def test_changed_form_is_checked_again_before_filling(site, monkeypatch):
+    """凭据卡打开期间若登录页变成注册页，浏览器回读表单后直接停止提交。"""
+    profile, _, posts = site
+    profile.action_url = profile.config.login_url
+    profile.config = replace(profile.config, protected_url=None, read_paths=())
+
+    def register(handler, invalid=False):
+        """保留原接收地址，但将密码和按钮改成创建账号。"""
+        handler.page("注册", '<form method="post" action="/login">'
+                     '<input name="username"><input type="password" autocomplete="new-password">'
+                     '<button type="submit">注册</button></form>')
+
+    monkeypatch.setattr(DemoHandler, "login_form", register)
+    with pytest.raises(PageFailure) as error:
+        execute_login(profile, no_challenge, evidence={})
+    assert error.value.code == "unsupported_login" and not posts and profile.load_state() is None
+
+
+@pytest.mark.parametrize("agreement", (False, True))
+def test_reopened_login_switches_password_mode_and_checks_agreement(site, monkeypatch, agreement):
+    """新上下文从验证码切到密码登录，有普通登录协议时先勾选再提交原生表单。"""
+    profile, _, posts = site
+    profile.action_url = profile.config.login_url
+    profile.config = replace(profile.config, protected_url=None, read_paths=())
+
+    def login_modes(handler, invalid=False):
+        """密码页签延迟出现，点击后才显示可提交的合成登录表单。"""
+        terms = '<label><input type="checkbox" required>我同意隐私政策</label>' if agreement else ""
+        html = """<meta charset="utf-8"><title>用户登录</title>
+            <div role="tablist" hidden><button role="tab" type="button">验证码登录</button>
+            <button role="tab" type="button" id="mode" aria-label="密码登录"><span>密码登录</span></button></div>
+            <form action="/login" method="post" hidden>
+              <input id="username" name="username"><input id="password" type="password" name="password">
+        """ + terms + """<button type="submit">登录</button></form>
+            <script>setTimeout(() => {document.querySelector('[role=tablist]').hidden = false}, 500);
+            document.querySelector('#mode').onclick = () => {document.querySelector('form').hidden = false};</script>"""
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/html; charset=utf-8")
+        handler.end_headers()
+        handler.wfile.write(html.encode("utf-8"))
+
+    monkeypatch.setattr(DemoHandler, "login_form", login_modes)
+    assert "首次登录" in execute_login(profile, no_challenge, evidence={})
+    assert posts == ["/login"]
+
+
+@pytest.mark.parametrize("scenario,code", [
+    ("navigate", None), ("spa", None), ("intercepted_form", None),
+    ("intercepted_early", "out_of_scope"), ("no_request", "checkpoint_missing"), ("no_identity", "checkpoint_missing"),
+    ("public_identity", "public_checkpoint"), ("early", "out_of_scope"),
+    ("foreign", "out_of_scope"), ("password_url", "out_of_scope"),
+    ("resend", "unsupported_login"), ("duplicate", "out_of_scope"),
+])
+def test_login_button_script_request(site, monkeypatch, scenario, code):
+    """真实 Chromium 操作脚本登录页，核对一次提交、协议、发送前拦截及刷新后的真实账号。"""
+    profile, _, _ = site
+    origin = profile.config.login_url.removesuffix("/login")
+    native_form = scenario.startswith("intercepted")
+    profile.action_url = origin + "/declared-login" if native_form else None
+    profile.config = replace(profile.config, protected_url=None, post_paths=("/declared-login",) if native_form else None,
+                             read_paths=())
+    original_get = DemoHandler.do_GET
+    received = []
+    app_sessions = []
+    external_reads = []
+    monkeypatch.setattr(login_browser, "_ACTION_MS", 2000)
+
+    def scripted_page(handler):
+        """提供按钮控制的登录表单，记录匿名与登录后复查实际落点的会话状态。"""
+        if handler.path == "/third-party-image":
+            external_reads.append(handler.path)
+            handler.respond(200)
+            return
+        if handler.path == "/app":
+            active = handler.server.session_state(handler.cookie_token()) == "active"
+            app_sessions.append(active)
+            if scenario == "public_identity" or (active and scenario != "no_identity"):
+                handler.page("账户", f'<span id="account">{profile.username}</span>')
+            elif active:
+                handler.page("账户", "<p>欢迎</p>")
+            else:
+                handler.respond(302, location="/login")
+            return
+        if handler.path == "/bootstrap?lang=zh":
+            handler.respond(200, b"ready")
+            return
+        if handler.path != "/login":
+            return original_get(handler)
+        html = """<main><h1>用户登录</h1><form>
+          <input name="username" id="user" autocomplete="username"><input type="password" id="pass">
+          <label><input type="checkbox" id="terms">我同意用户协议和隐私政策</label>
+          <label><input type="checkbox" id="news">订阅营销信息</label>
+          <button type="button" id="enter">登录</button></form></main>
+          <script>
+          const scenario = SCENARIO;
+          const image = new Image();
+          image.src = location.origin.replace('127.0.0.1','localhost') + '/third-party-image';
+          if (scenario === 'navigate') {
+              enter.hidden = true;
+              terms.onchange = () => setTimeout(() => { enter.hidden = !terms.checked; }, 250);
+          }
+          const submit = async () => {
+              if (scenario === 'no_request') return;
+              let url = '/api/session';
+              if (scenario === 'foreign') url = location.origin.replace('127.0.0.1','localhost') + url;
+              if (scenario === 'password_url') url += '?value=' + encodeURIComponent(pass.value);
+              const body = JSON.stringify({account:user.value, password:pass.value, terms:terms.checked, news:news.checked});
+              if (scenario === 'navigate') {
+                  const xhr = new XMLHttpRequest();
+                  xhr.open('POST', url);
+                  const result = new Promise(resolve => { xhr.onload = () => resolve(xhr.status); });
+                  xhr.send(body);
+                  if (await result !== 200) return;
+              } else {
+                  const response = await fetch(url, {method:'POST',body});
+                  if (!response.ok) return;
+              }
+              if (scenario === 'duplicate') await fetch(url, {method:'POST',body});
+              if (scenario === 'spa' || scenario === 'intercepted_form') history.pushState(null, '', '/app');
+              else location.assign('/app');
+          };
+          if (scenario === 'early' || scenario === 'intercepted_early') pass.oninput = submit;
+          fetch('/bootstrap?lang=zh').then(r => {
+              if (!r.ok) return;
+              if (scenario.startsWith('intercepted')) {
+                  const form = document.querySelector('form');
+                  form.onsubmit = event => { event.preventDefault(); submit(); };
+              } else enter.onclick = submit;
+          });
+          </script>""".replace("SCENARIO", json.dumps(scenario))
+        if native_form:
+            html = html.replace("<form>", '<form action="/declared-login" method="post">').replace(
+                'type="button" id="enter"', 'type="submit" id="enter"')
+        body = html.encode("utf-8")
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/html; charset=utf-8")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def scripted_post(handler):
+        """只让带选定账号、密码和普通协议的合成请求创建会话；记录路径以检查是否重发。"""
+        received.append(handler.path)
+        fields = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+        if handler.path != "/api/session" or fields != {
+            "account": profile.username, "password": profile.password, "terms": True, "news": False,
+        }:
+            handler.respond(401)
+        elif scenario == "resend":
+            handler.respond(307, location="/login")
+        else:
+            token = handler.server.issue_session("active", handler.cookie_token())
+            handler.respond(200, b"ok", token=token)
+
+    monkeypatch.setattr(DemoHandler, "do_GET", scripted_page)
+    monkeypatch.setattr(DemoHandler, "do_POST", scripted_post)
+    evidence = {}
+    if code:
+        with pytest.raises(PageFailure) as error:
+            execute_login(profile, no_challenge, evidence=evidence)
+        assert error.value.code == code
+        assert profile.load_state() is None
+        unsent = scenario in {"early", "intercepted_early", "foreign", "password_url", "no_request"}
+        assert received == ([] if unsent else ["/api/session"])
+        assert ("已提交登录请求" in str(error.value)) == (not unsent)
+    else:
+        assert "首次登录" in execute_login(profile, no_challenge, evidence=evidence)
+        assert evidence["checkpoint_url"] == origin + "/app" and received == ["/api/session"]
+        assert True in app_sessions and app_sessions[-1] is False and profile.load_state()
+    assert not external_reads
+
+
+@pytest.mark.parametrize("site_login", [True, False])
+def test_protected_entry_routing_by_login_state(site, monkeypatch, site_login):
+    """原首页按身份跳往仪表盘时可完成站点登录；详情仍须能核对原地址。"""
+    profile, _, posts = site
+    dashboard = profile.config.protected_url
+    entry = dashboard.removesuffix("/app") + "/start"
+    profile.action_url = profile.config.login_url
+    profile.site_login = site_login
+    profile.config = replace(profile.config, protected_url=entry, read_paths=())
+    original_get = DemoHandler.do_GET
+    entry_states = []
+
+    def route_entry(handler):
+        """记录原入口确实先在匿名会话、再在有效身份下访问过。"""
+        if handler.path == "/start":
+            active = handler.server.session_state(handler.cookie_token()) == "active"
+            entry_states.append(active)
+            handler.respond(302, location="/app" if active else "/login")
+        else:
+            original_get(handler)
+
+    monkeypatch.setattr(DemoHandler, "do_GET", route_entry)
+    monkeypatch.setattr(login_browser, "_ACTION_MS", 2000)
+    evidence = {}
+    if site_login:
+        assert "首次登录" in execute_login(profile, no_challenge, evidence=evidence)
+        assert evidence["checkpoint_url"] == dashboard and profile.load_state()
+    else:
+        with pytest.raises(PageFailure) as error:
+            execute_login(profile, no_challenge, evidence=evidence)
+        assert error.value.code == "checkpoint_missing" and profile.load_state() is None
+    assert entry_states == [False, True] and posts == ["/login"]
 
 
 def test_login_reuse_and_server_expiry(site):

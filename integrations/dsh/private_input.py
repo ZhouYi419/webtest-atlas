@@ -1,0 +1,53 @@
+"""从 DSH 已认证的本机卡片接收一次操作；账号密码只经过子进程标准输入。"""
+
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+from uuid import UUID
+
+from stdio import restore_driver_options
+
+from webtest_atlas.store import RunStoreVersionError, Store
+from webtest_atlas.site_config import SiteConfigError
+from webtest_atlas.task_accounts import CARD_READ_ACTIONS, private_task
+
+
+def handle_input(data: dict, path: Path) -> dict:
+    """只在主宿主准备的库中处理私有卡；打开普通对话时，未就绪的库中没有待办卡。"""
+    action = data["action"]
+    run = str(UUID(data["run"])) if "run" in data else None
+    no_card = {"run": None} if action == "pending" else {"status": "closed"}
+    try:
+        store = Store(path, initialize=False)
+    except FileNotFoundError:
+        if action in CARD_READ_ACTIONS:
+            return no_card
+        raise SiteConfigError("本机运行库尚未就绪，请先从当前版本的 DSH 宿主发起任务。") from None
+    try:
+        result = private_task(store, data, run)
+    except RunStoreVersionError as exc:
+        if action in CARD_READ_ACTIONS and exc.version in (0, 2):
+            return no_card
+        raise
+    return no_card if result is None else result
+
+
+def main() -> None:
+    """本机卡片可看账号，提交结果及错误只向所属浏览器返回固定诊断和脱敏证据。"""
+    try:
+        data = json.loads(sys.stdin.buffer.read(16385))
+        result = handle_input(data, Path(os.environ.get("WEBTEST_ATLAS_DB", ".local/atlas.sqlite3")))
+    except RunStoreVersionError as exc:
+        result = {"status": "error", "reason": str(exc)}
+    except SiteConfigError as exc:
+        result = {"status": "invalid", "reason": str(exc)}
+    except (ValueError, TypeError, KeyError, sqlite3.Error, OSError):
+        result = {"status": "error", "reason": "本机未能处理本次输入。请核对当前任务后重试。"}
+    print(json.dumps(result, ensure_ascii=True))
+
+
+if __name__ == "__main__":
+    restore_driver_options()
+    main()

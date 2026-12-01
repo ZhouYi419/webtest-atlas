@@ -45,6 +45,14 @@ def test_invalid_config(override):
         replace(site.demo_config("fixture"), **override)
 
 
+def test_script_login_has_no_preconfigured_submission_path():
+    """按需登录未声明接口时只由实际点击授权，终端固定配置仍需要精确路径。"""
+    config = replace(site.demo_config("fixture"), post_paths=None)
+    assert not config.allows("http://127.0.0.1:18765/session", "POST")
+    with pytest.raises(site.SiteConfigError, match="提交路径"):
+        site.save_profile(config, "fixture", "synthetic-password")
+
+
 def test_missing_profile_does_not_create_storage(monkeypatch, tmp_path):
     """登录前未配置时只给出本机操作提示，没有站点文件的目录维持原状。"""
     home = tmp_path / "unset"

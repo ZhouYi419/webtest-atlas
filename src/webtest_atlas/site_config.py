@@ -56,10 +56,11 @@ class SiteConfig:
 
     environment: str
     login_url: str
-    protected_url: str
+    protected_url: str | None
     account_selector: str
     account_text: str
-    post_paths: tuple[str, ...]
+    # 页面脚本在点击登录时决定请求地址，按需登录在浏览器发送时约束该请求。
+    post_paths: tuple[str, ...] | None
     read_paths: tuple[str, ...] = ()
     username_selector: str = "input[autocomplete=username], input[name=username], input[type=email]"
     password_selector: str = "input[type=password]"
@@ -74,25 +75,33 @@ class SiteConfig:
             if str(UUID(self.config_id)) != self.config_id:
                 raise ValueError
             login, origin, login_path = _address(self.login_url)
-            protected, other_origin, protected_path = _address(self.protected_url)
-            if (origin != other_origin or any((login.query, login.fragment, protected.query, protected.fragment))
-                    or login_path == protected_path):
+            pages = [login_path]
+            if login.query or login.fragment:
                 raise ValueError
+            if self.protected_url is not None:
+                protected, other_origin, protected_path = _address(self.protected_url)
+                if origin != other_origin or protected.query or protected.fragment or login_path == protected_path:
+                    raise ValueError
+                pages.append(protected_path)
             for key in ("environment", "account_selector", "account_text", "username_selector",
                         "password_selector", "submit_selector"):
                 if not isinstance(getattr(self, key), str) or not getattr(self, key).strip():
                     raise ValueError
             if not all(isinstance(value, str) for value in (self.challenge_selector, self.invalid_selector)):
                 raise ValueError
-            if not all(isinstance(paths, (list, tuple)) for paths in (self.read_paths, self.post_paths)):
+            if not isinstance(self.read_paths, (list, tuple)):
                 raise ValueError
-            reads = tuple(dict.fromkeys((login_path, protected_path, *(_path(p) for p in self.read_paths))))
-            posts = tuple(dict.fromkeys(_path(p) for p in self.post_paths))
-            if (not posts or any("*" in p for p in posts)
-                    or any("*" in p and (not p.endswith("/*") or p.count("*") != 1) for p in reads)):
+            reads = tuple(dict.fromkeys((*pages, *(_path(p) for p in self.read_paths))))
+            if any("*" in p and (not p.endswith("/*") or p.count("*") != 1) for p in reads):
                 raise ValueError
             object.__setattr__(self, "read_paths", reads)
-            object.__setattr__(self, "post_paths", posts)
+            if self.post_paths is not None:
+                if not isinstance(self.post_paths, (list, tuple)) or not self.post_paths:
+                    raise ValueError
+                posts = tuple(dict.fromkeys(_path(p) for p in self.post_paths))
+                if any("*" in p for p in posts):
+                    raise ValueError
+                object.__setattr__(self, "post_paths", posts)
         except (AttributeError, TypeError, ValueError):
             raise SiteConfigError("站点配置无效。请核对同源的登录与受保护页面、授权路径及表单定位；远程站点需要 HTTPS。") from None
 
@@ -106,7 +115,7 @@ class SiteConfig:
         if origin != configured_origin:
             return False
         if method == "POST":
-            return path in self.post_paths
+            return self.post_paths is not None and path in self.post_paths
         if method in {"GET", "HEAD"}:
             return any(path.startswith(p[:-1]) if p.endswith("/*") else path == p for p in self.read_paths)
         return False
@@ -206,6 +215,10 @@ class SiteProfile:
 
 def save_profile(config: SiteConfig, username: str, password: str) -> SiteProfile:
     """生成新的配置编号，原子保存账号、配置密文并清除旧会话。"""
+    if config.protected_url is None:
+        raise SiteConfigError("预配置站点须指定受保护页面。")
+    if config.post_paths is None:
+        raise SiteConfigError("终端配置的站点须指定登录提交路径。")
     if not isinstance(username, str) or not username.strip() or not isinstance(password, str) or not password:
         raise SiteConfigError("请填写测试账号和密码。")
     config = replace(config, config_id=str(uuid4()))
@@ -229,7 +242,8 @@ def load_profile() -> SiteProfile:
         payload = _unseal(row[1], config_id + "/profile")
         config = SiteConfig(**payload["config"])
         username, password = payload["username"], payload["password"]
-        if config.config_id != config_id or not all(isinstance(v, str) and v for v in (username, password)):
+        if (config.protected_url is None or config.post_paths is None or config.config_id != config_id
+                or not all(isinstance(v, str) and v for v in (username, password))):
             raise ValueError
         return SiteProfile(config, username, password, path)
     except (ValueError, TypeError, KeyError, AttributeError):
