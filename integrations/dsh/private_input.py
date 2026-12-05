@@ -16,17 +16,22 @@ from webtest_atlas.task_accounts import CARD_READ_ACTIONS, private_task
 
 
 def handle_input(data: dict, path: Path) -> dict:
-    """只在主宿主准备的库中处理私有卡；打开普通对话时，未就绪的库中没有待办卡。"""
+    """首个普通输入框可初始化新库；私有卡只访问宿主已准备并核对版本的运行库。"""
     action = data["action"]
     run = str(UUID(data["run"])) if "run" in data else None
     no_card = {"run": None} if action == "pending" else {"status": "closed"}
     try:
-        store = Store(path, initialize=False)
+        store = Store(path, initialize=action == "composer_ready" and not path.exists())
     except FileNotFoundError:
         if action in CARD_READ_ACTIONS:
             return no_card
         raise SiteConfigError("本机运行库尚未就绪，请先从当前版本的 DSH 宿主发起任务。") from None
     try:
+        if action == "composer_ready":
+            # 只有当前版本运行库可以打开，才允许本机输入栏接收本轮消息。
+            with store._transaction(mode="ro") as db:
+                db.execute("SELECT 1 FROM private_account_refs LIMIT 0")
+            return {"ready": True}
         if action in {"reserve_account_ref", "owns_account_ref"}:
             return handle_account_ref(store, data)
         result = private_task(store, data, run)

@@ -1,11 +1,14 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { parseAccountCommand } from './account-command.mjs'
+import { parseAccountCommand, prepareComposerText } from './account-command.mjs'
 
 const base = '/atlas-private'
 const publicFiles = new Map([['/card', ['card.html', 'text/html']], ['/card.js', ['card.js', 'text/javascript']],
-  ['/command',['command.html','text/html']], ['/command.js',['command.js','text/javascript']]])
+  ['/command',['command.html','text/html']], ['/command.js',['command.js','text/javascript']],
+  ['/account-command.mjs',['account-command.mjs','text/javascript']]])
+const composerStyle = readFileSync(new URL('composer.css',import.meta.url),'utf8')
 
 // 宿主的工具守卫同步通过私有管道核对会话，结果不进入模型上下文。
 function browserReply(action, session, run, account_ref) {
@@ -74,6 +77,8 @@ async function body(req) {
 // 会话卡只接受守卫核实过的站点任务；当前卡结束后再从运行库找同一会话的其他等待项。
 export function privateCards(ctx, input = localInput) {
   const active = new Map()
+  // 与宿主就绪守卫同时注册。样式写入首页的 head；即使客户端组件加载失败，原生历史编辑器也不能接收键入或粘贴。
+  ctx.inject(['tools'], scope => { scope.on('webserver/index-inject', rows => rows.push({kind:'style',text:composerStyle})) })
   // 保存同一次本机查询的承诺；晚到的旧请求不能清除随后新绑定的任务。
   const runFor = session => {
     if (!active.has(session)) {
@@ -112,18 +117,27 @@ export function privateCards(ctx, input = localInput) {
           res.writeHead(403).end()
           return
         }
-        const {session, run, action, instruction, card_id, method, account, username, alias, password, reuse, code} = await body(req)
+        const {session, run, action, instruction, request_id, card_id, method, account, username, alias, password, reuse, code} = await body(req)
         if (typeof session !== 'string' || !/^[\w-]{1,128}$/u.test(session)) {
           res.writeHead(400).end()
           return
         }
-        if (action === 'private_command') {
-          const parsed = parseAccountCommand(instruction)
+        if (action === 'composer_ready') {
+          const result = await input({action,session})
+          res.writeHead(result.ready ? 200 : 503, {'content-type':'application/json'}).end(JSON.stringify({ready:result.ready === true}))
+          return
+        }
+        if (action === 'private_command' || action === 'compose') {
+          const parsed = action === 'compose' ? prepareComposerText(instruction) : parseAccountCommand(instruction)
           let reply = {reason:'请按“用手机号或邮箱的密码登录站点”填写，可将密码方式换成验证码或省略。'}
-          if (parsed) {
-            const reserved = await input({action:'reserve_account_ref',session,identifier:parsed.identifier})
+          if (parsed?.reason || parsed?.command) reply = parsed
+          else if (parsed) {
+            const {commandPrefix,...privateFields} = parsed
+            const reservation = {action:'reserve_account_ref',session,...privateFields}
+            if (request_id !== undefined) reservation.request_id = request_id
+            const reserved = await input(reservation)
             reply = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu.test(reserved.account_ref)
-              ? {command:parsed.commandPrefix + reserved.account_ref}
+              ? {command:commandPrefix + reserved.account_ref}
               : {reason:'本机未能保存本次身份引用，请重试。'}
           }
           res.writeHead(200, {'content-type':'application/json; charset=utf-8'}).end(JSON.stringify(reply))

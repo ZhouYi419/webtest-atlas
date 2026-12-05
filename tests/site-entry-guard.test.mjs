@@ -182,6 +182,105 @@ const ambiguous = { ...named, status: 'ambiguous', environments: ['生产环境'
 const question = { questions: [{ id: 'environment', question: '要更新百度的哪个环境？',
   options: ambiguous.environments.map(label => ({ label })) }] }
 
+const testScope = {environment:'测试环境'}
+const knownSites = ['Aweb','Bweb'].map((site_name, i) => ({
+  deployment_id:i ? '8d0f8a35-a9ba-4068-a098-494658412cad' : 'e7aa597d-01ed-44c2-8a6d-515d7c9d297a',
+  site_name,environment:'测试环境',label:site_name + '（测试环境）',
+}))
+
+test('“环境的业务对象”被模型填入站名时提供准确重试参数，有明确站名时保留原目标', () => {
+  const words = '请看一下测试环境的值班台，告诉我当前交接状态和本次回执。'
+  const {event,dispatch,result} = host()
+  event(words)
+  const error = dispatch(start,{...testScope,site_name:'值班台'},'mistaken')
+  assert.match(error, /"environment":"测试环境"/u)
+  assert.doesNotMatch(error, /"site_name"/u)
+  assert.equal(dispatch(ask,{questions:[{id:'entry_url'}]},'wrong-question'),error)
+  assert.equal(dispatch(start,testScope,'corrected'),undefined)
+  result('corrected',{status:'ambiguous_site',targets:knownSites})
+  const card = {questions:[{id:'site',question:'要看哪个站点？',options:knownSites.map(({label}) => ({label}))}]}
+  assert.equal(dispatch(ask,card,'card'),undefined)
+  result('card',{answers:[{id:'site',selected:[knownSites[1].label]}]})
+  assert.equal(dispatch(start,{...testScope,deployment_id:knownSites[1].deployment_id},'chosen'),undefined)
+  const context = host(undefined,() => ({site_name:'Aweb',run_id:run,environment:'生产环境'}))
+  context.event(words)
+  assert.match(context.dispatch(start,{...testScope,site_name:'值班台'},'mistaken-with-context'),/"site_name":"Aweb"/u)
+  assert.equal(context.dispatch(start,{...testScope,site_name:'Aweb'},'correct-context'),undefined)
+  for (const clearName of ['请打开值班台的测试环境。','请看测试环境的站点 值班台。','看测试环境的值班台网站。']) {
+    event(clearName)
+    assert.equal(dispatch(start,{...testScope,site_name:'值班台'},'named'),undefined,clearName)
+  }
+})
+
+test('空白会话按环境选站，只接受对应原生卡回执或真人紧邻回复；当前站可跨环境', () => {
+  const siteQuestion = {questions:[{id:'site',question:'要看哪个站点？',options:knownSites.map(({label}) => ({label}))}]}
+  for (const typed of [true,false]) {
+    const {event,dispatch,result} = host()
+    event('看看测试环境')
+    const selected = {...testScope,deployment_id:knownSites[1].deployment_id}
+    assert.ok(dispatch(start,selected,'before'))
+    assert.equal(dispatch(start,testScope,'resolve'),undefined)
+    result('untrusted',{status:'ambiguous_site',targets:knownSites})
+    assert.ok(dispatch(ask,siteQuestion,'forged'))
+    result('resolve',{status:'ambiguous_site',targets:knownSites})
+    assert.ok(dispatch(ask,question,'wrong-card'))
+    if (typed) {
+      event('我选 Bweb')
+    } else {
+      assert.equal(dispatch(ask,siteQuestion,'card'),undefined)
+      result('card',{answers:[{id:'site',selected:[knownSites[1].label]}]})
+    }
+    assert.ok(dispatch(start,{...selected,deployment_id:knownSites[0].deployment_id},'other'))
+    assert.ok(dispatch(start,{...selected,login:true},'change-op'))
+    const foreign = {id:'fresh'}
+    event('看看测试环境',undefined,'user/message',foreign)
+    assert.ok(dispatch(start,selected,'other-chat',foreign))
+    assert.equal(dispatch(start,selected,'picked'),undefined)
+    assert.ok(dispatch(start,selected,'duplicate'))
+  }
+  const named = host(undefined, () => ({site_name:'Aweb',run_id:run,environment:'生产环境'}))
+  named.event('看看测试环境')
+  assert.match(named.dispatch(start,testScope,'resolve'),/Aweb/u)
+  assert.ok(named.dispatch(start,{...testScope,site_name:'Bweb'},'other'))
+  assert.equal(named.dispatch(start,{...testScope,site_name:'Aweb'},'context'),undefined)
+})
+
+test('明确多站时按原清单逐个启动，某一站受阻后继续；其他目标、重复和新话题均不继承授权', () => {
+  const {event,dispatch,result} = host(() => true)
+  const batch = {...testScope,all_sites:true,site_names:['Aweb','Bweb']}
+  const [first,second] = knownSites.map(({deployment_id}) => ({...testScope,deployment_id}))
+  event('把 Aweb 和 Bweb 的测试环境都查一下')
+  assert.ok(dispatch(start,{...batch,site_names:null},'widen'))
+  assert.ok(dispatch(start,{...batch,site_names:['Aweb','Cweb']},'invent'))
+  assert.equal(dispatch(start,batch,'plan'),undefined)
+  result('plan',{status:'site_targets',targets:knownSites})
+  assert.ok(dispatch(start,{...first,environment:'生产环境'},'production'))
+  assert.equal(dispatch(start,first,'first'),undefined)
+  assert.ok(dispatch(start,second,'parallel'))
+  result('first',{run_id:run,status:'running',...testScope})
+  assert.ok(dispatch(start,second,'unfinished'))
+  assert.equal(dispatch(finish,{run_id:run,outcome:'blocked'},'close'),undefined)
+  result('close',{run_id:run,status:'blocked'})
+  assert.ok(dispatch(start,first,'duplicate'))
+  assert.equal(dispatch(start,second,'second'),undefined)
+  result('second',{status:'error'})
+  event('看看测试环境')
+  assert.ok(dispatch(start,second,'unrelated'))
+  event('Aweb 和 Bweb 的测试环境，都查一下，分别告诉我回执。')
+  assert.equal(dispatch(start,batch,'punctuation'),undefined)
+  assert.ok(dispatch(start,{...testScope,all_sites:true},'omit-names'))
+  event('Aweb 和 Bweb 的测试环境都查一下，但不要查 Bweb。')
+  assert.ok(dispatch(start,batch,'excluded-name'))
+  event('不要把两个测试站都查，只看 Aweb')
+  assert.ok(dispatch(start,{...testScope,all_sites:true},'negative'))
+  for (const words of ['两站的测试环境都查一下','两个测试站都查一下']) {
+    event(words)
+    assert.equal(dispatch(start,{...testScope,all_sites:true},'both'),undefined)
+    result('both',{status:'site_targets',targets:[knownSites[0]]})
+    assert.match(dispatch(start,first,'count'),/两站/u)
+  }
+})
+
 test('密码任务结束或宿主重启后按当前真人会话找回目标，改用验证码无须确认已绑定环境', () => {
   const saved = {run_id:run,entry_url:site,site_name:'甲站',environment:'生产环境'}
   const lookup = id => id === 'chat-one' ? saved : null

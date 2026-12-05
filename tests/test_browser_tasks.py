@@ -8,8 +8,79 @@ import pytest
 
 from webtest_atlas import browser_tasks as tasks
 from webtest_atlas.site_config import SiteConfigError, _seal
-from webtest_atlas.store import RUN_STORE_VERSION, Store
+from webtest_atlas.store import RUN_STORE_VERSION, SiteSelectionError, Store
 from webtest_atlas.task_accounts import private_task
+
+
+def test_environment_and_batch_resolve_current_deployments_without_learned_queries(tmp_path, monkeypatch):
+    """新对话按登记环境选站；批量按名称过滤，权限失败和成功证据各归各的运行。"""
+    store = Store(tmp_path / "atlas.sqlite3")
+    a_test, b_test = "https://a.test.example/", "https://b.test.example/"
+    a_prod = "https://a.prod.example/"
+    for name, env, url in (("Aweb", "测试环境", a_test), ("Bweb", "测试环境", b_test), ("Aweb", "生产环境", a_prod)):
+        store.prepare_named_read(name, env, url)
+    with pytest.raises(SiteSelectionError) as exc:
+        tasks.start_task(store, environment="测试环境")
+    options = exc.value.result
+    assert options["status"] == "ambiguous_site"
+    assert [choice["label"] for choice in options["targets"]] == ["Aweb（测试环境）", "Bweb（测试环境）"]
+    with store._transaction() as db:
+        assert db.execute("SELECT count(*) FROM query_methods").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM browser_tasks").fetchone()[0] == 0
+    batch = tasks.start_task(store, environment="测试环境", all_sites=True, site_names=["Bweb", "Cweb", "Aweb"])
+    assert batch["status"] == "site_targets" and batch["missing_sites"] == ["Cweb"]
+    assert batch["targets"] == list(reversed(options["targets"]))
+    opened = []
+    proofs = {b_test: "当前身份没有访问权限", a_test: "查询回执 A01", a_prod: "生产回执"}
+
+    def open_target(url, **settings):
+        """按打开的合成部署返回该站自己的页面证据。"""
+        opened.append(url)
+        return {"pid": os.getpid(), "url": url}, {"title": "回执", "snapshot": "- paragraph: " + proofs[url]}
+
+    def observe_target(handle, action):
+        """在同一个窗口重新读取拒绝访问的证据，供结案核实。"""
+        return {"title": "回执", "snapshot": "- paragraph: " + proofs[handle["url"]]}
+
+    monkeypatch.setattr(tasks.browser, "start_browser", open_target)
+    monkeypatch.setattr(tasks.browser, "browser_action", observe_target)
+    monkeypatch.setattr(tasks.browser, "close_browser", lambda handle: None)
+    runs = []
+    for target, status, url in zip(batch["targets"], ["blocked", "found"], [b_test, a_test]):
+        run = tasks.start_task(store, environment="测试环境", deployment_id=target["deployment_id"])["run_id"]
+        record = tasks.finish_task(store, run, status, proofs[url])
+        assert record["outcome"] == status and record["deployment"]["deployment_id"] == target["deployment_id"]
+        assert proofs[url] in record["reason"]
+        runs.append(run)
+    assert len(set(runs)) == 2 and opened == [b_test, a_test]
+    with pytest.raises(SiteConfigError, match="原环境"):
+        tasks.start_task(store, environment="生产环境", deployment_id=batch["targets"][0]["deployment_id"])
+    sole = tasks.start_task(store, environment="生产环境")
+    assert sole["environment"] == "生产环境" and sole["site_name"] == "Aweb" and opened[-1] == a_prod
+
+
+def test_address_change_removes_old_candidate_but_preserves_direct_history_and_unnamed_site(tmp_path):
+    """改址后环境清单只列新入口和独立登记的网址；显式重看旧 URL 不会使它重新出现在清单。"""
+    store = Store(tmp_path / "atlas.sqlite3")
+    old, new, unnamed = "https://old.example/", "https://new.example/", "https://unnamed.example/"
+    env = "测试环境"
+    run, _, _ = store.prepare_named_read("Aweb", env, old)
+    store.finish(run, "read", "已读取原首页。", "原首页", None)
+    history = store.get(run)
+    store.begin_site_read(unnamed, env)
+    store.update_site_address("Aweb", env, new)
+    with store._transaction() as db:
+        assert tasks.locate(store, db, old, None, None, True)[0]["deployment_id"] == history["deployment"]["deployment_id"]
+        assert {row["entry_url"] for row in tasks.deployment_candidates(db, env)} == {new, unnamed}
+        with pytest.raises(SiteConfigError, match="原环境"):
+            tasks.locate(store, db, None, None, env, False, deployment_id=history["deployment"]["deployment_id"])
+    batch = tasks.start_task(store, environment=env, all_sites=True)
+    assert {item["label"] for item in batch["targets"]} == {"Aweb（测试环境）", "https://unnamed.example/（测试环境）"}
+    assert store.get(run) == history
+    store.update_site_address("Aweb", env, old)
+    with store._transaction() as db:
+        assert store._find_site(db, "Aweb", env)["deployment_id"] == history["deployment"]["deployment_id"]
+        assert {row["entry_url"] for row in tasks.deployment_candidates(db, env)} == {old, unnamed}
 
 
 @pytest.mark.parametrize("old_version", [2, 3])

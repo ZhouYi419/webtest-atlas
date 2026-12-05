@@ -20,9 +20,29 @@ def test_private_reference_ownership_and_transaction(tmp_path):
     assert phone.encode() not in path.read_bytes()
     with pytest.raises(RuntimeError):
         with store._transaction() as db:
-            assert consume_account_ref(db, key) == phone
+            assert consume_account_ref(db, key) == {"identifier": phone}
             raise RuntimeError("模拟任务创建失败")
     with store._transaction() as db:
-        assert consume_account_ref(db, key) == phone
+        assert consume_account_ref(db, key) == {"identifier": phone}
     with store._transaction() as db, pytest.raises(SiteConfigError, match="已使用或已过期"):
         consume_account_ref(db, key)
+
+
+def test_mixed_credentials_bind_target_and_retry(tmp_path):
+    """一次混输只为相同会话、目标和输入建立一个引用，重试不覆盖其他请求。"""
+    store = Store(tmp_path / "atlas.sqlite3")
+    request = {"action": "reserve_account_ref", "session": "example",
+               "request_id": "834a51e2-b593-4c18-91b9-ef982f9ce7f9",
+               "identifier": "synthetic-member", "password": "synthetic-private-example",
+               "entry_url": "http://127.0.0.1:3002/case", "environment": "测试环境"}
+    ref = handle_account_ref(store, request)["account_ref"]
+    assert handle_account_ref(store, request)["account_ref"] == ref
+    for replacement in [{"session": "different"}, {"password": "other"}, {"entry_url": "https://else.example/"}]:
+        with pytest.raises(SiteConfigError, match="已更改"):
+            handle_account_ref(store, {**request, **replacement})
+    for value in [request["identifier"], request["password"]]:
+        assert value.encode() not in store.db_path.read_bytes()
+    with store._transaction() as db:
+        assert consume_account_ref(db, ref) == {k: request[k] for k in ("identifier", "password", "entry_url", "environment")}
+    with pytest.raises(SiteConfigError, match="指定.*站点"):
+        handle_account_ref(store, {k: v for k, v in request.items() if k != "entry_url"})

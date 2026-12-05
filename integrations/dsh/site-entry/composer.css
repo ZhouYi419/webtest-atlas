@@ -1,0 +1,24 @@
+/* 首屏即生效。只封闭 Atlas 当前页面会话栏的原生 Lexical 正文，工作区选择器仍可使用。 */
+[data-composer-card] [data-input-scroll] { display: none !important; }
+[data-composer-card] [data-input-scroll]:has([aria-haspopup=menu]:not([contenteditable=true])) { display: block !important; }
+[data-composer-card] [data-composer-overlay]:has([data-atlas-input]) { position: static; height: auto; }
+[data-atlas-input] { padding: 4px 12px 0; font: inherit; color: inherit; }
+[data-atlas-composer] {
+  display: block; width: 100%; min-height: 2.8em; max-height: min(14em,35vh);
+  field-sizing: content; resize: none; box-sizing: border-box; background: transparent;
+  color: inherit; font: inherit; border: 0; padding: 2px; outline: none;
+}
+[data-composer-card]:has([data-atlas-composer]:focus-visible) {
+  box-shadow: 0 0 0 1px var(--dsw-alias-button-info-fill);
+}
+[data-atlas-input] output { display: block; font: inherit; font-size: .85em; }
+[data-atlas-input] button {
+  display: block; margin: 4px 0 0 auto; font: inherit; font-size: .9em; cursor: pointer;
+  border-radius: 999px; padding: .2em .85em; border: 1px solid currentColor; background: transparent; color: inherit;
+}
+[data-composer-card]:not(:has([data-atlas-native-safe])) button[aria-busy] { visibility: hidden; }
+[data-atlas-input] [data-atlas-send] {
+  position: absolute; right: 10px; bottom: 7px; width: 34px; height: 34px; padding: 0;
+  z-index: 1; border: 0; color: var(--dsw-alias-label-on-color); background: var(--dsw-alias-button-info-fill);
+  font-size: 22px; font-weight: 600; line-height: 1;
+}

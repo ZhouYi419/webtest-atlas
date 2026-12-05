@@ -181,18 +181,22 @@ async def atlas_start_task(url: str | None = None, site_name: str | None = None,
                            login: bool = False, new_account: bool = False, account_number: int | None = None,
                            previous_run_id: str | None = None,
                            login_method: Literal["password", "verification_code"] | None = None,
-                           account_label: str | None = None, account_ref: str | None = None) -> dict:
-    """登录传 login=true。未指定方式就省略 login_method。用户指定密码或验证码才分别传 password 或 verification_code。account_label 只传真人点名的公开别名。可用 previous_run_id 沿用原部署。"""
+                           account_label: str | None = None, account_ref: str | None = None,
+                           deployment_id: str | None = None, all_sites: bool = False, site_names: list[str] | None = None) -> dict:
+    """只给环境可返回站点卡，选后传 deployment_id。明确多站都查传 environment、all_sites=true 和点名的 site_names，按返回的编号逐站办理。登录传 login=true。未指定方式就省略 login_method。用户指定密码或验证码才分别传 password 或 verification_code。account_label 只传真人点名的公开别名。可用 previous_run_id 沿用原部署。"""
     if login_method and not login:
         return {"status": "blocked", "reason": "指定登录方式时需要同时指定 login=true。"}
     try:
         site_name = checked_site_name(site_name) if site_name else None
+        if site_names is not None:
+            site_names = [checked_site_name(name) for name in site_names]
         environment = environment_label(environment)
     except ValueError as exc:
         return {"status": "blocked", "reason": str(exc)}
     return await browser_call(browser_tasks.start_task, url, site_name, environment, login, new_account, account_number,
                               previous_run_id=previous_run_id, login_method=login_method,
-                              account_label=account_label, account_ref=account_ref)
+                              account_label=account_label, account_ref=account_ref,
+                              deployment_id=deployment_id, all_sites=all_sites, site_names=site_names)
 
 
 @mcp.tool()

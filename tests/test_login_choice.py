@@ -9,8 +9,50 @@ from test_details import card, current_ref
 from test_landing import website
 from webtest_atlas import agent_browser
 from webtest_atlas.browser_tasks import finish_task, start_task, step_task
+from webtest_atlas.private_account_refs import handle_account_ref
 from webtest_atlas.site_config import SiteConfigError, _seal
 from webtest_atlas.store import Store
+
+
+@pytest.mark.browser
+def test_mixed_input_credentials_stay_on_the_requested_deployment(tmp_path, monkeypatch):
+    """同源其他部署不能领取口令；原部署用一次性引用登录，核实后才保存该身份的密码。"""
+    page = """<meta charset=utf-8><form><label>账号<input id=user autocomplete=username></label>
+      <label>密码<input id=pass type=password></label><button type=button onclick="authenticate()">登录</button></form>
+      <p id=result></p><script>function authenticate() {
+        if (user.value === 'fixture-only-agent' && pass.value === 'Demo-Only-Password-780') location.assign('/office');
+        else result.textContent = '账号或密码错误';
+      }</script>"""
+    monkeypatch.setenv("WEBTEST_ATLAS_HEADED", "0")
+    store = Store(tmp_path / "atlas.sqlite3")
+    credentials = {"identifier": "fixture-only-agent", "password": "Demo-Only-Password-780"}
+    with website({"/a": (200, {}, page), "/office": (200, {}, "<h1>本次受保护的对账工作台</h1>")}) as (origin, visits), ExitStack() as resources:
+        worker = agent_browser._Session(resources)
+        monkeypatch.setattr(agent_browser, "launch_worker", lambda: {"pid": os.getpid()})
+        monkeypatch.setattr(agent_browser, "call_worker", lambda handle, operation, **args: worker.dispatch(operation, args))
+        private = {"action": "reserve_account_ref", "session": "chat-A", "entry_url": origin + "/a",
+                   "environment": "测试环境", **credentials}
+        key = handle_account_ref(store, private)["account_ref"]
+        for path, environment in [("/b", "测试环境"), ("/a", "生产环境")]:
+            with pytest.raises(SiteConfigError, match="与所选登录目标不符"):
+                start_task(store, url=origin + path, environment=environment, login=True, login_method="password", account_ref=key)
+        assert not visits
+        start = start_task(store, url=private["entry_url"], environment="测试环境", login=True, account_ref=key)
+        run = start["run_id"]
+        filled = step_task(store, run, "credentials", username_ref=current_ref(start, "textbox", "账号"),
+                           password_ref=current_ref(start, "textbox", "密码"))
+        assert not filled.get("needs_account_input")
+        assert worker._active().get_by_label("密码").input_value() == credentials["password"]
+        with store._transaction(mode="ro") as db:
+            assert db.execute("SELECT credentials FROM deployment_accounts").fetchone()[0] is None
+        result = step_task(store, run, "click", ref=current_ref(filled, "button", "登录"))
+        assert "本次受保护的对账工作台" in result["observation"]["snapshot"]
+        completed = finish_task(store, run, "authenticated", "本次受保护的对账工作台")
+        assert completed["authenticated"] and visits.count(("GET", "/office")) == 1
+        with store._transaction(mode="ro") as db:
+            assert db.execute("SELECT credentials FROM deployment_accounts").fetchone()[0]
+        for secret in credentials.values():
+            assert secret not in repr([start, filled, result, completed]) and secret.encode() not in store.db_path.read_bytes()
 
 
 @pytest.mark.browser

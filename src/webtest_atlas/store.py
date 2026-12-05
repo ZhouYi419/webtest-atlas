@@ -30,16 +30,18 @@ class SiteSelectionError(Exception):
     """保存可返回对话的站点定位结果，让用户补齐环境或明确改址。"""
 
     def __init__(self, status: str, site_name: str | None, reason: str, environments: list[str] | None = None,
-                 *, url: str | None = None):
+                 *, url: str | None = None, targets: list[dict] | None = None):
         """返回当前请求的站名或网址及环境选项，使追问答复能够继续同一目标。"""
         super().__init__(reason)
-        self.result: dict[str, str | list[str]] = {"status": status, "reason": reason}
+        self.result: dict = {"status": status, "reason": reason}
         if site_name is not None:
             self.result["site_name"] = site_name
         if url is not None:
             self.result["url"] = url
         if environments is not None:
             self.result["environments"] = environments
+        if targets is not None:
+            self.result["targets"] = targets
 
 
 def _utc_now() -> str:
@@ -298,8 +300,9 @@ class Store:
             if current is None:
                 raise SiteSelectionError("not_found", site_name, "没有找到可更新的站点配置，请核对名称和环境。")
             if current["entry_url"] != entry_url:
-                # 只释放指定名称；新址发生冲突时，事务会恢复原绑定。
+                # 旧入口退出可发现清单，部署及历史仍按原 ID 保留；新址冲突时一并回滚。
                 db.execute("DELETE FROM site_entries WHERE deployment_id=?", (current["deployment_id"],))
+                db.execute("DELETE FROM entry_environments WHERE deployment_id=?", (current["deployment_id"],))
                 target = self._bind_site(db, current["site_name"], current["environment"], entry_url)
             else:
                 target = current
@@ -338,22 +341,24 @@ class Store:
                        site_name: str | None = None, *, login: bool = False, request_url: str | None = None) -> sqlite3.Row:
         """按当前网址归属分配部署，只在尚未确认环境的登录请求中要求补选。"""
         current = self._current_entry(db, entry_url)
-        if current:
-            if environment in (None, "未指定", current["environment"]):
-                return current
-            if current["environment"] != "未指定":
+        # 改址只撤下当前登记。再次点名旧 URL 时仍认得已确认的环境和原来的部署。
+        known = current or db.execute("""SELECT * FROM deployments WHERE entry_url=? AND environment!='未指定'""",
+                                      (entry_url,)).fetchone()
+        if known:
+            if environment in (None, "未指定", known["environment"]):
+                if current or (environment is None and not site_name):
+                    return known
+                environment = known["environment"]
+            elif known["environment"] != "未指定":
                 raise SiteSelectionError("conflict", site_name,
-                                         f"这个完整入口已登记为{current['environment']}，请核对环境或提供对应地址。", url=entry_url)
+                                         f"这个完整入口已登记为{known['environment']}，请核对环境或提供对应地址。", url=entry_url)
         elif login and environment is None:
             raise SiteSelectionError("needs_environment", site_name, "请为本次登录选择环境，也可以填写环境名称或选择未指定。",
                                      ["生产环境", "测试环境", "开发环境", "预发环境", "未指定"], url=request_url or entry_url)
 
         label = environment or "未指定"
         # 匿名观察可以重复使用未指定部署。给入口指定真实环境时，另建部署以隔离两个环境的账号。
-        row = None
-        if label == "未指定":
-            row = db.execute("SELECT * FROM deployments WHERE entry_url=? AND environment='未指定'",
-                             (entry_url,)).fetchone()
+        row = db.execute("SELECT * FROM deployments WHERE entry_url=? AND environment=?", (entry_url, label)).fetchone()
         if row is None:
             row = db.execute("INSERT INTO deployments (deployment_id,entry_url,environment) VALUES(?,?,?) RETURNING *",
                              (str(uuid.uuid4()), entry_url, label)).fetchone()

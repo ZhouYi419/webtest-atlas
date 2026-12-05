@@ -13,6 +13,7 @@ const runFormat = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu
 const denied = '操作与本次用户提供的站点名称、地址或环境不符。请按原话选择工具和参数。'
 const deniedStart = '请按当前用户给的网址或站点发起浏览器任务，只传明确指定的环境与账号。'
 const choose = '请调用 ask_user_question，使用 id 为 environment 的单选题，选项标签逐一使用返回的原始环境名称。'
+const chooseSite = '请调用 ask_user_question，使用 id 为 site 的单选题，选项标签逐一使用 targets 中的 label。'
 const deniedLogin = 'login_site 只用于明确指定的本机预配置后台。登录用户给出或已登记的站点，请按用户原话调用 atlas_start_task。'
 const unlabelled = '未指定'
 const shortAliases = new Set(['生产', '测试', '开发', '预发'])
@@ -39,6 +40,11 @@ function environmentName(text) {
   return shortAliases.has(short) ? short : label
 }
 
+// 允许环境前的动作和状语连写，例如“请继续匿名查看测试环境”，同时保留用户自定义的环境名。
+function stripEnvironmentAction(text) {
+  return text.replace(/^(?:(?:请|帮我|麻烦|先|再|也|继续|直接|匿名|只读|打开|进入|查看|访问|查询|检索|检查|看看|看下|看一下|看|查一下|查|登录|登陆|当前站点的|本站的|进|到|在)\s*)+/u,'')
+}
+
 // 先提取清楚的命名语句，再由工具提出的标签与用户原文核对。“所在环境”只是在询问结果。
 function environmentAllowed(text, value) {
   if (typeof value !== 'string' || !/^[\p{L}\p{N}_ -]{1,40}$/u.test(value)) return false
@@ -47,10 +53,12 @@ function environmentAllowed(text, value) {
   for (const match of text.matchAll(/([\p{L}\p{N}_-]{1,40})\s*环境/gu)) {
     const prefix = match[1]
     if (/(?:所在|当前|对应|目标|哪个|该|本次|各自|运行|所在的|对应的)$/u.test(prefix)) continue
-    const label = prefix.split(/(?:这是|属于|作为|的|是|为)/u).at(-1)
+    const label = stripEnvironmentAction(prefix.split(/(?:这是|属于|作为|的|是|为)/u).at(-1))
+      .replace(/^(?:所有|全部|每个|两个|两站)/u,'')
     if (label && !/^(?:用|看|请|到|新|在|或|和|查|名称|本|其)$/u.test(label)) names.add(environmentName(label + '环境'))
   }
   for (const match of text.matchAll(/(测试|生产|开发|预发)用的/gu)) names.add(match[1])
+  for (const match of text.matchAll(/(?:两(?:个)?|所有|全部|每个)(测试|生产|开发|预发)站(?:点)?/gu)) names.add(match[1])
   for (const match of text.matchAll(/(?:^|[\s，,。；;])(测试|生产|开发|预发)(?=$|[\s，,。；;])/gu)) names.add(match[1])
   // 引号内可以有空格。显式命名优先于从普通散文中猜测，“test”本身也可能是动词。
   for (const match of text.matchAll(/环境(?:名称|名)?\s*(?:[:：=]|为|是|叫做|叫)\s*(?:[“「"']([\p{L}\p{N}_ -]{1,40})[”」"']|([\p{L}\p{N}_-]+))/gu)) {
@@ -255,6 +263,56 @@ function taskAddress(value) {
   } catch { /* 不是本次消息中的有效站点入口。 */ }
 }
 
+// 只有真人点名的并列站点，或明确指向该环境全部/两站的动作，才能申请多站执行。
+function batchRequest(description, args) {
+  if (!args.environment || args.url || args.site_name || args.previous_run_id || args.account_ref || args.deployment_id) return false
+  const clauses = description.split(/[，,。；;！!？?\n]/u)
+  const index = clauses.findIndex(part => /(?:都|分别|逐站|各自|逐个|所有|全部|每个)/u.test(part)
+    && /(?:查|看|读|打开|访问|检索|核对|检查|测)/u.test(part)
+    && !/(?:不(?:要|用|必)|别|禁止|如果|假如|是否|怎么|如何|排除|除外)/u.test(part))
+  if (index < 0 || !environmentAllowed(description,args.environment)) return false
+  // “A 和 B 的测试环境，都查一下”将目标和动作拆成相邻分句，两句仍共同限定这次操作。
+  const action = clauses[index]
+  const clause = index && /^\s*(?:(?:请|也|先)\s*)?(?:都|分别|逐站|各自|逐个)/u.test(action)
+    ? clauses[index - 1] + ' ' + action : action
+  if (/(?:不要|不用|不必|别|排除|除外|如果|假如)/u.test(clause)) return false
+  if (args.site_names != null) {
+    return Array.isArray(args.site_names) && args.site_names.length >= 2
+      && new Set(args.site_names.map(name => typeof name === 'string' && name.toLowerCase())).size === args.site_names.length
+      && args.site_names.every(name => namedIn(clause,name) && !clauses.some(part =>
+        /(?:不要|不用|别查|别看|排除|除外|跳过)/u.test(part) && namedIn(part,name)))
+  }
+  // 无站名的量词须直接修饰站点或环境，避免把“甲乙两站”放大为全库所有测试站。
+  const generic = clause.trim().replace(/^(?:(?:请|帮我|麻烦|先|再|把|将|查看|查询|检查|打开|看看|访问|查下|看下)\s*)+/u,'')
+  const env = environmentName(args.environment)
+  const explicitScope = new RegExp('^(?:(?:两(?:个|个已登记的)?|所有|全部|每个|各个)(?:(?:已登记的)?(?:站点|网站|站)的?\\s*' + env
+    + '(?:环境)?|' + env + '(?:环境|站点|站))|' + env + '(?:环境)?的?(?:两(?:个)?|所有|全部|每个)(?:站点|网站|站))','u')
+  return explicitScope.test(generic) && !/(?:只|仅|排除|除外|除了|不要|别查|跳过)/u.test(description)
+}
+
+// 只承接以目标环境开头的省略句；另一个明确站名不能被误当成沿用当前站。
+function refersToEnvironment(description, environment) {
+  if (!environment || !environmentAllowed(description,environment)) return false
+  const lead = stripEnvironmentAction(description.trim())
+  return lead.startsWith(environmentName(environment)) || lead.startsWith(environment)
+}
+
+// “看测试环境的交接记录”里环境限定的是查询对象；“看交接系统的测试环境”则明确点了站名。
+function environmentQueryObject(description, environment, site) {
+  if (!site || !refersToEnvironment(description,environment)) return false
+  const lead = stripEnvironmentAction(description.trim()).split(/[，,。；;！!？?\n]/u)[0]
+  const short = environmentName(environment)
+  const prefix = [short + '环境', environment, short].find(label => lead.startsWith(label))
+  if (!prefix) return false
+  const tail = lead.slice(prefix.length).trim()
+  if (!/^(?:中|里|下|内)?的/u.test(tail) || !namedIn(tail,site)) return false
+  // “测试环境的站点 X”“测试环境的 X 网站”等保留真人指明的站名。
+  const position = tail.toLowerCase().indexOf(site.toLowerCase())
+  return !/(?:站点|网站|站名|域名|站点名|系统名|平台名)\s*(?:是|为|叫|名为|叫做)?\s*[「“"]?$/u.test(tail.slice(0,position))
+    && !/^[」”"]?\s*(?:这个|这家|这一)?(?:站点|网站|平台|系统)/u.test(tail.slice(position + site.length))
+    && !/(?:网站|站点|平台|系统)$/u.test(site)
+}
+
 // 只用真人明确的目标或本对话已绑定的目标启动；登录不能借用全库中唯一的查询方法。
 function taskStartIssue(grant, args, currentTarget) {
   const target = messageTarget(grant.words, taskAddress)
@@ -272,6 +330,27 @@ function taskStartIssue(grant, args, currentTarget) {
     return '用户已指定登录方式。请用 atlas_start_task 并传 login=true、login_method="' + grant.method + '"。'
   }
   if (args.login_method != null && args.login_method !== grant.method) return deniedStart
+  if (args.all_sites) {
+    return !target.urls.size && batchRequest(target.description,args) ? undefined : deniedStart
+  }
+  if (args.site_names != null || args.deployment_id != null) return deniedStart
+  if (!target.urls.size && named && environmentQueryObject(target.description,args.environment,site)) {
+    const saved = prior?.siteName ?? currentTarget()?.site_name
+    if (!saved || saved.toLowerCase() !== site.toLowerCase()) {
+      const fields = saved ? {site_name:saved,environment:args.environment} : {environment:args.environment}
+      grant.targetCorrection = '原话中环境之后的是要查看的业务内容。请立即重试 atlas_start_task，目标参数用 '
+        + JSON.stringify(fields) + '，保留原操作和身份参数。无需询问网址；若返回 ambiguous_site，立即展示 id=site 的站点卡。'
+      return grant.targetCorrection
+    }
+  }
+  if (!target.urls.size && !named && refersToEnvironment(target.description,args.environment)) {
+    if (/(?:不要|不用|不必|禁止|别|如果|如何|怎么|为什么)\s*(?:再|直接|匿名)?(?:看|查|访问|打开|读|进|登录)/u.test(target.description)) return deniedStart
+    if (!grant.login && !/(?:看|查|打开|访问|读|进|核对|检索|检查|测试一下)/u.test(target.description)) return deniedStart
+    const savedName = prior?.siteName ?? currentTarget()?.site_name
+    if (previous || url || (site && site !== savedName)) return deniedStart
+    if (savedName && !site) return '请沿用本次对话中已明确的站点，传 site_name=' + JSON.stringify(savedName) + ' 和用户指定的 environment。'
+    return
+  }
   if (target.urls.size || named) {
     if (previous != null || target.urls.size && !target.urls.has(url) || !target.urls.size && url || site && !named) return deniedStart
   } else if (grant.login) {
@@ -290,7 +369,7 @@ function taskStartIssue(grant, args, currentTarget) {
         + '"，省略 url、site_name 和 environment。' + (grant.method ? '保留 login=true、login_method="' + grant.method + '"。' : '')
     }
   } else {
-    if (previous != null || site || url) return deniedStart
+    if (previous != null || site || url || args.environment) return deniedStart
     if (!/(?:查|找|测|详情|模块|了解|打开|看|重跑|复用|inspect|find|search|query|check|look up)/iu.test(target.description)) return deniedStart
   }
   const description = site ? target.description.replace(site,' ') : target.description
@@ -313,9 +392,21 @@ function matchesQuestion(pending, questions) {
 }
 
 // 真人可在紧接着的消息里直接回复唯一候选环境；普通新任务不会继承待选操作。
-function replyChoice(words, labels) {
+function replyChoice(words, pending) {
   const reply = words.trim().replace(/^(?:我选(?:择)?|选(?:择)?|用|就用)\s*/u, '').replace(/[。！!]$/u, '').trim()
-  return labels.find(label => environmentName(reply) === environmentName(label))
+  if (pending.questionId === 'site') {
+    const matches = pending.targets.filter(target => target.label === reply || target.site_name?.toLowerCase() === reply.toLowerCase())
+    return matches.length === 1 ? matches[0].label : undefined
+  }
+  return pending.labels.find(label => environmentName(reply) === environmentName(label))
+}
+
+// 所有重放都保留发起时的登录、身份及环境；本轮真人选择只改变目标部署。
+function sameStartOptions(original, call) {
+  return environmentName(original.environment ?? '') === environmentName(call.environment ?? '')
+    && original.login === call.login && original.method === call.method
+    && original.newAccount === call.newAccount && original.accountNumber === call.accountNumber
+    && original.accountLabel === call.accountLabel && original.accountRef === call.accountRef
 }
 
 // 通过已授权分派的 callId 识别后端结构化结果，与网页标题、助手文本及其他工具输出隔离。
@@ -352,6 +443,25 @@ function siteResult(state, event) {
     }
     return
   }
+  if (call.name === startTask && ['site_targets','ambiguous_site'].includes(result.status)) {
+    const targets = result.targets
+    if (!Array.isArray(targets) || targets.some(item => !item || !runFormat.test(item.deployment_id)
+        || typeof item.label !== 'string' || !item.label || typeof item.environment !== 'string'
+        || (call.environment && environmentName(call.environment) !== environmentName(item.environment))
+        || (call.names && !call.names.some(name => name.toLowerCase() === item.site_name?.toLowerCase())))) return
+    if (new Set(targets.map(item => item.label)).size !== targets.length
+        || new Set(targets.map(item => item.deployment_id)).size !== targets.length) return
+    if (call.allSites && result.status === 'site_targets') {
+      if (!call.names && /(?:两|2)个?(?:站点|网站|站|(?:测试|生产|开发|预发)(?:环境|站点|站))/u.test(state.grant.words) && targets.length !== 2) {
+        state.batchProblem = '登记的候选数量与“两站”不符，请让用户明确站名后再逐站办理。'
+        return
+      }
+      state.batch = {...call, targets:new Map(targets.map(item => [item.deployment_id,item])), words:state.grant.words}
+    } else if (!call.allSites && result.status === 'ambiguous_site' && targets.length > 1) {
+      state.pending = {...call, questionId:'site', labels:targets.map(item => item.label), targets, answered:false, asking:false}
+    }
+    return
+  }
   const sameName = call.siteName && typeof result.site_name === 'string' && result.site_name.toLowerCase() === call.siteName.toLowerCase()
   // 按名选环境时绑定原站点及给定地址；只给网址的登录请求只需补首次缺失的环境。
   const calledUrl = call.url
@@ -372,7 +482,7 @@ function siteResult(state, event) {
   const environment = result.deployment?.environment ?? result.environment
   if (typeof environment === 'string' && (!call.environment || environmentName(environment) === environmentName(call.environment))
       && (result.run_id || result.status === 'updated')) {
-    state.last = { siteName: call.siteName, url:call.url, environment }
+    state.last = { siteName: call.siteName ?? call.chosenSite ?? result.site_name ?? null, url:call.url, environment }
   }
 }
 
@@ -390,6 +500,10 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
     if (event.type === 'tool/result') {
       const message = event.data.message
       const call = state.grant?.calls.get(message?.toolCallId)
+      if (message?.toolCallId && call?.id && state.batch?.starting === message.toolCallId) {
+        delete state.batch.starting
+        state.batch.targets.delete(call.id)
+      }
       if (call && [startTask,browserStep,finishTask].includes(call.name) && !message.isError && event.data.error === undefined) {
         let record
         try { record = JSON.parse(message.content?.find(part => part.type === 'text')?.text) } catch { /* 缺少结构化运行结果。 */ }
@@ -402,7 +516,8 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
             }
             state.grant.run = record.run_id
             state.run = record.run_id
-            if (publicOnly(state.grant.words)) {
+            if (call.batchWords && state.batch) state.batch.activeRun = record.run_id
+            if (publicOnly(call.batchWords ?? state.grant.words)) {
               state.publicRuns ??= new Set()
               state.publicRuns.add(record.run_id)
             }
@@ -439,11 +554,12 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
     if (typeof source.rpcId !== 'string' || !source.rpcId || source.principal !== undefined) {
       delete state.pending
       delete state.last
+      delete state.batch
       return
     }
     const words = messageText(content)
     const target = messageTarget(words)
-    const reply = state.pending && !state.pending.answered && replyChoice(words, state.pending.labels)
+    const reply = state.pending && !state.pending.answered && replyChoice(words, state.pending)
     if (reply) {
       state.pending.selected = reply
       state.pending.answered = true
@@ -455,6 +571,7 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
     // 卡片回执和刷新后的明确续办以数据库中绑定的会话为准；聊天里出现另一个运行号不会授予操作权。
     const resume = /^继续浏览器任务\s+([\da-f-]{36})$/iu.exec(words.trim())
     const resumeOwned = resume && runFormat.test(resume[1]) && checkBinding('owns_browser',session.id,resume[1])
+    delete state.batchProblem
     // 只把真人独立发出的选择用于已经暂停的原运行；问句、页面文字和暂停前的指令均不授予操作权。
     const choice = /^(继续(?:等待)?|结束等待|取消等待)[。！!]?$/u.exec(words.trim())
     if ((choice || resumeOwned) && !state.run) {
@@ -486,6 +603,7 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
       && !/(?:暂停|停止|取消|不要继续|别继续|查询运行|查看运行|另一个任务)/u.test(words))) {
       state.grant.run = state.run
     }
+    if (!state.grant.run || state.grant.run !== state.batch?.activeRun) delete state.batch
     delete state.last
   })
 
@@ -501,9 +619,10 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
       return configuredLoginAllowed(grant.words) && !grant.target.urls.size ? undefined : deniedLogin
     }
     const pending = state.pending
+    const chooseMessage = pending?.questionId === 'site' ? chooseSite : choose
     if (name === ask) {
-      if (!pending) return '本次工具没有返回待选环境。请先按用户指定的目标调用 atlas_start_task；如果已经取得运行号，继续原任务。'
-      if (!matchesQuestion(pending, args?.questions)) return choose + ' 题干只询问所属环境，选项可仅填 label；账号密码只在本机登录卡片填写。'
+      if (!pending) return grant.targetCorrection ?? '本次工具没有返回待选环境。请先按用户指定的目标调用 atlas_start_task；如果已经取得运行号，继续原任务。'
+      if (!matchesQuestion(pending, args?.questions)) return chooseMessage + ' 题干只询问目标，选项可仅填 label。'
       pending.asking = true
       grant.calls.set(execution.callId, { name, pending })
       return
@@ -515,6 +634,7 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
       environment:args.environment ?? null,newAccount:args.new_account ?? false,accountNumber:args.account_number,accountLabel:args.account_label,
       accountRef:args.account_ref,
       login:args.login ?? false,method:args.login_method,previous:args.previous_run_id,
+      allSites:args.all_sites ?? false,names:args.site_names,id:args.deployment_id,
       runId:args.run_id,action:args.action,username:args.username_ref,password:args.password_ref}
     if (browserAction) {
       if (!runFormat.test(args.run_id) || grant.run !== args.run_id) return '此浏览器任务未在当前对话发起或续办。查询历史请使用 get_run。'
@@ -542,21 +662,38 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
     if (pending) {
       if (!pending.selected) {
         if (pending.answered) return '已跳过选择，本次操作已停止。'
-        return (pending.problem ?? '') + choose
+        return (pending.problem ?? '') + chooseMessage
       }
+      const picked = pending.questionId === 'site' && pending.targets.find(item => item.label === pending.selected)
       if (pending.name !== name || pending.siteName !== call.siteName || pending.url !== call.url
           || pending.newAccount !== call.newAccount || pending.accountNumber !== call.accountNumber || pending.accountLabel !== call.accountLabel || pending.login !== call.login
           || pending.method !== call.method || pending.previous !== call.previous
           || pending.runId !== call.runId || pending.action !== call.action || pending.username !== call.username || pending.password !== call.password
-          || (args.url != null && !call.url) || pending.used || call.environment !== pending.selected) return denied
+          || (args.url != null && !call.url) || pending.used || call.allSites || call.names != null
+          || (picked ? call.id !== picked.deployment_id || !sameStartOptions(pending,call)
+                     : call.id !== pending.id || call.environment !== pending.selected)) return denied
+      if (picked) call.chosenSite = picked.site_name
       pending.used = true
     } else if (name === startTask) {
       if (grant.run) return '本次任务已经打开，请用 atlas_browser_step 继续当前运行。'
-      const problem = taskStartIssue(grant,args,() => {
-        if (!Object.hasOwn(grant,'lastBrowser')) grant.lastBrowser = lookupTarget(session.id)
-        return grant.lastBrowser
-      })
-      if (problem) return problem
+      if (state.batchProblem) return state.batchProblem
+      if (state.batch) {
+        const picked = state.batch.targets.get(call.id)
+        if (!picked || !sameStartOptions(state.batch,call) || call.allSites || call.names != null || call.siteName
+            || args.url != null || call.previous != null || state.batch.starting) {
+          return '请按原清单逐站使用 deployment_id 和原 environment 启动，先完成当前目标；每个目标只启动一次。'
+        }
+        call.chosenSite = picked.site_name
+        call.batchWords = state.batch.words
+        state.batch.starting = execution.callId
+      } else {
+        const problem = taskStartIssue(grant,args,() => {
+          if (!Object.hasOwn(grant,'lastBrowser')) grant.lastBrowser = lookupTarget(session.id)
+          return grant.lastBrowser
+        })
+        if (problem) return problem
+        delete grant.targetCorrection
+      }
     } else if (!browserAction) {
       if (name === openSite && grant.login) return '用户要求登录，请使用 atlas_start_task 并在同一个浏览器完成原任务。'
       if (!authorizedSite(grant, name, args)) return denied

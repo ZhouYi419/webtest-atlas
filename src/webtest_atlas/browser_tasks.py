@@ -31,10 +31,67 @@ def entry_address(url):
         return f"{scheme}://{authority}/#atlas-entry-{digest}", url
 
 
-def locate(store, db, url, site_name, environment, login, *, previous_run_id=None):
-    """按显式目标或对话已绑定的运行找回部署；只有业务查询可按唯一已学方法复跑。"""
+def claim_identity(db, reference_id, deployment, address, login_method):
+    """在建运行的事务中领取本机身份。混输密码须匹配原指令的完整入口、站名及环境。"""
+    from .private_account_refs import consume_account_ref
+
+    reference = consume_account_ref(db, reference_id)
+    username = reference["identifier"]
+    if "password" not in reference:
+        return username, None
+    target_url = reference.get("entry_url")
+    target_site = reference.get("site_name")
+    target_env = reference.get("environment")
+    # 只校验原消息实际指定的目标；完整路径可区分同源下的两个部署。拒绝时整笔事务回滚，引用仍可按原目标使用。
+    mismatch = SiteConfigError("本次本机凭据与所选登录目标不符，请按原指令选择站点与环境。")
+    if not (target_url or target_site) or login_method == "verification_code":
+        raise mismatch
+    if target_url and entry_address(target_url)[0] != entry_address(address)[0]:
+        raise mismatch
+    if target_env and target_env != deployment["environment"]:
+        raise mismatch
+    if target_site and not db.execute("SELECT 1 FROM site_entries WHERE deployment_id=? AND site_name=?",
+                                      (deployment["deployment_id"], target_site)).fetchone():
+        raise mismatch
+    return username, {"username": username, "password": reference["password"]}
+
+
+def deployment_candidates(db, environment, *, deployment_id=None, learned_only=False):
+    """按当前入口归属读取登记的部署；无目标的查询复跑另外限定到已学过的部署。"""
+    return db.execute("""SELECT d.*,s.site_name FROM deployments d
+        LEFT JOIN site_entries s USING(deployment_id)
+        LEFT JOIN entry_environments e ON e.entry_url=d.entry_url
+        WHERE (e.deployment_id=d.deployment_id OR
+               (e.entry_url IS NULL AND (s.site_name IS NOT NULL OR ?) AND d.environment='未指定'))
+          AND (? IS NULL OR d.environment=?) AND (? IS NULL OR d.deployment_id=?)
+          AND (NOT ? OR EXISTS(SELECT 1 FROM query_methods m WHERE m.deployment_id=d.deployment_id))
+        ORDER BY COALESCE(s.site_name,d.entry_url) COLLATE NOCASE,d.environment,d.deployment_id""",
+        (learned_only or deployment_id is not None, environment, environment, deployment_id, deployment_id, learned_only)).fetchall()
+
+
+def public_targets(rows):
+    """构建单选卡和多站任务共用的部署清单；私有网址只公开主机及可区分的部署短号。"""
+    targets = []
+    for row in rows:
+        name = row["site_name"]
+        address, marker, _ = row["entry_url"].partition("/#atlas-entry-")
+        display = name or (f"{address} · {row['deployment_id'][:8]}" if marker else address)
+        targets.append({"deployment_id": row["deployment_id"], "site_name": name, "environment": row["environment"],
+                        "label": f"{display}（{row['environment']}）"})
+    return targets
+
+
+def locate(store, db, url, site_name, environment, login, *, previous_run_id=None, deployment_id=None):
+    """按选中的部署、明确目标、当前环境或已绑定运行找回本次浏览器入口。"""
     key, address = entry_address(url) if url else (None, None)
-    if previous_run_id is not None:
+    if deployment_id is not None:
+        if url or site_name or previous_run_id:
+            raise SiteConfigError("选择部署后请只传该部署编号和原任务的环境。")
+        rows = deployment_candidates(db, environment, deployment_id=deployment_id)
+        if not rows:
+            raise SiteConfigError("这个部署已无法按原环境找回，请重新选择站点。")
+        row = rows[0]
+    elif previous_run_id is not None:
         if url or site_name:
             raise SiteConfigError("沿用原运行时请直接使用该运行编号；切换站点时请指定新目标。")
         previous = db.execute("""SELECT d.* FROM browser_tasks t JOIN deployments d USING(deployment_id)
@@ -63,21 +120,14 @@ def locate(store, db, url, site_name, environment, login, *, previous_run_id=Non
             row = store._resolve_entry(db, row["entry_url"], environment, site_name, login=True)
     elif key:
         row = store._resolve_entry(db, key, environment, login=login)
-    elif login:
+    elif login and not environment:
         raise SiteConfigError("请指明要登录的站点或网址。同一对话重试可使用上一次的浏览器运行。")
     else:
-        rows = db.execute("""SELECT DISTINCT d.* FROM query_methods m JOIN deployments d USING(deployment_id)
-                            WHERE (? IS NULL OR d.environment=?)""", (environment, environment)).fetchall()
+        rows = deployment_candidates(db, environment, learned_only=not environment)
         if not rows:
-            raise SiteConfigError("请指明要查询的站点或网址。")
+            raise SiteConfigError(f"尚未登记{environment}的站点，请提供入口网址。" if environment else "请指明要查询的站点或网址。")
         if len(rows) > 1:
-            labels = []
-            for candidate in rows:
-                name = db.execute("SELECT site_name FROM site_entries WHERE deployment_id=?",
-                                  (candidate["deployment_id"],)).fetchone()
-                label = name[0] if name else candidate["entry_url"].partition("/#atlas-entry-")[0]
-                labels.append(f"{label}（{candidate['environment']}）")
-            raise SiteSelectionError("ambiguous_site", None, "请选择这次要查询的站点：" + "、".join(labels))
+            raise SiteSelectionError("ambiguous_site", None, "请用站点单选卡选择本次要访问的部署。", targets=public_targets(rows))
         row = rows[0]
     if address is not None and address != key and key == row["entry_url"]:
         db.execute("""INSERT INTO browser_entries VALUES(?,?) ON CONFLICT(entry_key) DO UPDATE SET address=excluded.address""",
@@ -148,7 +198,8 @@ def save_render_progress(store, db, run, observation, paused):
 
 
 def start_task(store, url=None, site_name=None, environment=None, login=False, new_account=False, account_number=None,
-               *, login_method=None, previous_run_id=None, account_label=None, account_ref=None):
+               *, login_method=None, previous_run_id=None, account_label=None, account_ref=None,
+               deployment_id=None, all_sites=False, site_names=None):
     """每个用户任务打开独立浏览器；只为已确定的身份恢复已验证的会话。"""
     if login_method is not None and (login_method not in LOGIN_METHODS or not login):
         raise SiteConfigError("请为明确的登录请求指定密码或验证码方式。")
@@ -159,27 +210,49 @@ def start_task(store, url=None, site_name=None, environment=None, login=False, n
         raise SiteConfigError("请只指定一个账号。")
     label = account_label.strip() if account_label else None
     with store._transaction() as db:
-        deployment, address = locate(store, db, url, site_name, environment, login, previous_run_id=previous_run_id)
+        if site_names is not None and not all_sites:
+            raise SiteConfigError("多站点清单需与 all_sites 同时使用。")
+        if all_sites:
+            if not environment or url or site_name or previous_run_id or deployment_id or account_ref:
+                raise SiteConfigError("多站任务请指定一个环境和可选的站名列表，每个部署单独选择身份。")
+            rows = deployment_candidates(db, environment)
+            missing = []
+            if site_names is not None:
+                if len(set(name.casefold() for name in site_names)) != len(site_names) or len(site_names) < 2:
+                    raise SiteConfigError("请提供至少两个不同的站名。")
+                by_name = {row["site_name"].casefold(): row for row in rows if row["site_name"]}
+                rows = [by_name[name.casefold()] for name in site_names if name.casefold() in by_name]
+                missing = [name for name in site_names if name.casefold() not in by_name]
+            return {"status": "site_targets", "targets": public_targets(rows), "missing_sites": missing,
+                    "reason": "依次按 deployment_id 发起各站的原任务，分别核实结果。未登记的站点列入单独的阻塞项。"}
+        deployment, address = locate(store, db, url, site_name, environment, login, previous_run_id=previous_run_id,
+                                     deployment_id=deployment_id)
         dep = deployment["deployment_id"]
+        registered = db.execute("SELECT site_name FROM site_entries WHERE deployment_id=?", (dep,)).fetchone()
+        supplied = None
         if account_ref is not None:
-            from .private_account_refs import consume_account_ref
-            label = consume_account_ref(db, account_ref)
-        account = selected_account(db, dep, account_number, new_account, label)
+            label, supplied = claim_identity(db, account_ref, deployment, address, login_method)
+            if supplied:
+                login_method = "password"
+        account = (identity_for_username(db, dep, label) if supplied else
+                   selected_account(db, dep, account_number, new_account, label))
         account_id = account["account_id"] if account else None
         state = None
         # 主动登录先观察本次可选方式。按指定身份执行业务查询时可直接尝试有效会话。
         if not login and not login_method and account and account["session"]:
             state = _unseal(account["session"], account_id + "/session")
-        identity = saved_identity(account, identifier_only=True) if account else None
+        identity = supplied or (saved_identity(account, identifier_only=True) if account else None)
         run, _ = store._begin(db, "login" if login else "read", None, "已建立浏览器任务，正在打开站点。")
         db.execute("""INSERT INTO browser_tasks(run_id,deployment_id,phase,account_id,revision,account_number,new_account,
-                    used_identity,requested_method,requested_label,restored) VALUES(?,?,'opening',?,?,?,?,?,?,?,?)""",
+                    used_identity,requested_method,requested_label,restored,identity) VALUES(?,?,'opening',?,?,?,?,?,?,?,?,?)""",
                    (run, dep, account_id, account["revision"] if account else None, account_number, new_account, bool(state),
-                    login_method, _seal({"label": label}, run + "/label") if label else None, bool(state)))
+                    login_method, _seal({"label": label}, run + "/label") if label else None, bool(state),
+                    _seal(supplied, run + "/identity") if supplied else None))
         knowledge = load_knowledge(db, dep, account_id)
     handle = None
     try:
-        secrets = tuple(value for value in (label, identity["username"] if identity else None) if value)
+        private_values = identity or {}
+        secrets = tuple(value for value in (label, private_values.get("username"), private_values.get("password")) if value)
         handle, observation = browser.start_browser(address, storage_state=state, secrets=secrets, login_method=login_method)
         paused = observation.get("render", {}).get("state") == "timed_out"
         with store._transaction() as db:
@@ -195,9 +268,14 @@ def start_task(store, url=None, site_name=None, environment=None, login=False, n
         reason = str(exc) if isinstance(exc, browser.BrowserTaskError) else "浏览器任务未能启动，请检查本机运行环境。"
         with store._transaction() as db:
             end_task(store, db, run, "error", "blocked", reason)
-        return store.get(run)
-    result = {"run_id": run, "status": status, "environment": deployment["environment"],
+        result = store.get(run)
+        if registered:
+            result["site_name"] = registered["site_name"]
+        return result
+    result = {"run_id": run, "status": status, "deployment_id": dep, "environment": deployment["environment"],
               "observation": observation, "knowledge": knowledge}
+    if registered:
+        result["site_name"] = registered["site_name"]
     if observation.get("human_verification"):
         result["needs_human_verification"] = True
     if paused:
