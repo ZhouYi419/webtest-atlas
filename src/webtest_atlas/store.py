@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 
-RUN_STORE_VERSION = 3
+RUN_STORE_VERSION = 4
 
 
 class RunStoreVersionError(sqlite3.DatabaseError):
@@ -123,8 +123,10 @@ class Store:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == RUN_STORE_VERSION:
                 return
-            if version == 2:
-                self._create_browser_tables(db)
+            if version in (2, 3):
+                if version == 2:
+                    self._create_browser_tables(db)
+                self._add_login_choices(db)
                 return
             if version != 0 or db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
                 raise RunStoreVersionError(version)
@@ -199,6 +201,7 @@ class Store:
                 detail_url TEXT NOT NULL, phase TEXT NOT NULL, purpose TEXT NOT NULL
             )""")
             self._create_browser_tables(db)
+            self._add_login_choices(db)
 
     @staticmethod
     def _create_browser_tables(db: sqlite3.Connection) -> None:
@@ -222,6 +225,21 @@ class Store:
             method TEXT NOT NULL, actions TEXT NOT NULL, verified_at TEXT NOT NULL,
             FOREIGN KEY(deployment_id,account_id) REFERENCES deployment_accounts(deployment_id,account_id))""")
         db.execute("CREATE INDEX query_methods_scope ON query_methods(deployment_id,account_id,verified_at)")
+
+    @staticmethod
+    def _add_login_choices(db: sqlite3.Connection) -> None:
+        """给当前运行和账号追加登录选择；已有账号的成功方式保留未知，历史步骤和密文原样保留。"""
+        from .private_account_refs import create_account_refs
+        create_account_refs(db)
+        db.execute("ALTER TABLE deployment_accounts ADD COLUMN alias BLOB")
+        db.execute("ALTER TABLE deployment_accounts ADD COLUMN last_method TEXT CHECK(last_method IN ('password','verification_code'))")
+        db.execute("ALTER TABLE deployment_accounts ADD COLUMN last_verified TEXT")
+        db.execute("ALTER TABLE deployment_accounts ADD COLUMN last_run TEXT REFERENCES runs(run_id)")
+        db.execute("ALTER TABLE browser_tasks ADD COLUMN requested_method TEXT")
+        db.execute("ALTER TABLE browser_tasks ADD COLUMN selected_method TEXT")
+        db.execute("ALTER TABLE browser_tasks ADD COLUMN executed_method TEXT")
+        db.execute("ALTER TABLE browser_tasks ADD COLUMN requested_label BLOB")
+        db.execute("ALTER TABLE browser_tasks ADD COLUMN restored INTEGER NOT NULL DEFAULT 0")
         db.execute(f"PRAGMA user_version = {RUN_STORE_VERSION}")
 
     @contextmanager

@@ -1,16 +1,18 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { parseAccountCommand } from './account-command.mjs'
 
 const base = '/atlas-private'
-const publicFiles = new Map([['/card', ['card.html', 'text/html']], ['/card.js', ['card.js', 'text/javascript']]])
+const publicFiles = new Map([['/card', ['card.html', 'text/html']], ['/card.js', ['card.js', 'text/javascript']],
+  ['/command',['command.html','text/html']], ['/command.js',['command.js','text/javascript']]])
 
 // 宿主的工具守卫同步通过私有管道核对会话，结果不进入模型上下文。
-function browserReply(action, session, run) {
+function browserReply(action, session, run, account_ref) {
   const project = process.env.ATLAS_PROJECT
   const response = spawnSync(process.env.ATLAS_PYTHON, [join(project, 'integrations/dsh/private_input.py')], {
     cwd:project, env:{...process.env,PYTHONPATH:join(project,'src'),PYTHONUTF8:'1'}, windowsHide:true,
-    input:JSON.stringify({action,session,run}), encoding:'utf8', stdio:['pipe','pipe','ignore'], timeout:8000,
+    input:JSON.stringify({action,session,run,account_ref}), encoding:'utf8', stdio:['pipe','pipe','ignore'], timeout:8000,
   })
   if (response.status !== 0) return null
   try { return JSON.parse(response.stdout) } catch { return null }
@@ -24,6 +26,11 @@ export function browserBinding(action, session, run) {
 // 换登录方式时从已认证会话找回最近目标，可在宿主重启后使用。
 export function lastBrowserTarget(session) {
   return browserReply('last_browser_target', session)
+}
+
+// 仅在本次真人指令点名相同引用后核实会话归属，不读取引用的明文标识。
+export function ownsAccountRef(session, ref) {
+  return browserReply('owns_account_ref', session, undefined, ref)?.status === 'bound'
 }
 
 // 单次子进程以私有管道接收字段；命令行、错误回显及 DSH 工具参数不承载账号或密码。
@@ -70,7 +77,7 @@ export function privateCards(ctx, input = localInput) {
   // 保存同一次本机查询的承诺；晚到的旧请求不能清除随后新绑定的任务。
   const runFor = session => {
     if (!active.has(session)) {
-      const pending = input({action:'pending', session}).then(value => value.run).catch(error => {
+      const pending = input({action:'pending', session}).then(({run,card_id}) => run ? {run,revision:card_id} : null).catch(error => {
         if (active.get(session) === pending) active.delete(session)
         throw error
       })
@@ -105,23 +112,41 @@ export function privateCards(ctx, input = localInput) {
           res.writeHead(403).end()
           return
         }
-        const {session, run, action, account, username, password} = await body(req)
+        const {session, run, action, instruction, card_id, method, account, username, alias, password, reuse, code} = await body(req)
         if (typeof session !== 'string' || !/^[\w-]{1,128}$/u.test(session)) {
           res.writeHead(400).end()
           return
         }
+        if (action === 'private_command') {
+          const parsed = parseAccountCommand(instruction)
+          let reply = {reason:'请按“用手机号或邮箱的密码登录站点”填写，可将密码方式换成验证码或省略。'}
+          if (parsed) {
+            const reserved = await input({action:'reserve_account_ref',session,identifier:parsed.identifier})
+            reply = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu.test(reserved.account_ref)
+              ? {command:parsed.commandPrefix + reserved.account_ref}
+              : {reason:'本机未能保存本次身份引用，请重试。'}
+          }
+          res.writeHead(200, {'content-type':'application/json; charset=utf-8'}).end(JSON.stringify(reply))
+          return
+        }
         const slot = runFor(session)
-        const current = await slot
+        const binding = await slot
+        const current = binding?.run
         let result
-        if (action === 'status') result = {run:current}
-        else if (action === 'submit' && current !== run && typeof run === 'string') {
-          // 首次提交的回包可能丢失。只查回同一会话的终态，绝不再次提交密码。
-          result = await input({action:'receipt',session,run})
-        } else if (!current || current !== run || !['card','submit','skip'].includes(action)) {
+        if (action === 'status') result = binding ?? {run:null}
+        else if (['submit','resend'].includes(action) && current !== run && typeof run === 'string') {
+          // 回包可能丢失。只查同一会话的回执，不重送口令，也不重复发码。
+          result = await input({action:'receipt',session,run,card_id})
+        } else if (!current || current !== run || !['card','submit','skip','resend'].includes(action)) {
           res.writeHead(409).end()
           return
         } else {
-          result = await input({action,session,run,account,username,password})
+          const data = {action,session,run,card_id}
+          if (action === 'submit') {
+            if (code !== undefined) data.code = code
+            else Object.assign(data,{method,account,username,alias,password,reuse})
+          }
+          result = await input(data)
           if (action !== 'card' && result.run_id === run && !result.needs_account_input && active.get(session) === slot) {
             active.delete(session)
           }
@@ -135,7 +160,7 @@ export function privateCards(ctx, input = localInput) {
   })
   return (session, run) => {
     const binding = input({action:'bind', session, run}).then(result => {
-      if (result.status === 'bound') return run
+      if (result.status === 'bound') return {run,revision:result.card_id}
       if (active.get(session) === binding) active.delete(session)
       return null
     }).catch(() => {

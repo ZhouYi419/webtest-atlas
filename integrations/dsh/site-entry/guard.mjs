@@ -1,5 +1,5 @@
 // 只在正式宿主分派公开页面读取前，使用当前会话真实用户消息核对目标。
-import { browserBinding, lastBrowserTarget, privateCards } from './private-host.mjs'
+import { browserBinding, lastBrowserTarget, ownsAccountRef, privateCards } from './private-host.mjs'
 export const inject = ['tools', 'sessions']
 
 const openSite = 'mcp__atlas__open_site'
@@ -160,6 +160,24 @@ function verificationRequested(text) {
   })
 }
 
+// 只从真人要求执行的方式提取密码或验证码；同时列出两种方式时交由本机卡选择。
+function requestedMethod(description) {
+  const code = verificationRequested(description)
+  const password = !publicOnly(description) && description.split(/[，,。；;！!\n]/u).some(clause =>
+    !discussesLogin(clause) && /(?:账[号户])?密码(?:方式|的方式)?\s*(?:登[录陆]|sign in|log in)|(?:改用|换成|使用|采用|用)(?:账[号户])?密码(?=$|[\s，,。；;])/iu.test(clause))
+  if (code && /(?:密码.{0,6}(?:或|和|还是).{0,6}验证码|验证码.{0,6}(?:或|和|还是).{0,6}密码)/u.test(description)) return null
+  if (code) return 'verification_code'
+  return password ? 'password' : null
+}
+
+// “验证码没到”和“不要重发”都不能授权再次发码，每次明确请求只放行一个重发动作。
+function resendRequested(words) {
+  return words.split(/[，,。；;！!\n]/u).some(clause => {
+    if (/(?:不|别|禁止|为什么|怎么|如果|是否|何时|如何).{0,16}(?:再|重)|(?:重发|再发).{0,12}(?:是什么|为什么|怎么)/u.test(clause)) return false
+    return /(?:重发|重新(?:发送|获取)|再(?:发|发送|取|获取))(?:一下|一次|一个|一遍)?\s*(?:(?:短信|邮箱)?验证码|短信)|(?:验证码|短信).{0,8}(?:重发|再发|重新(?:发送|获取))|^(?:请|帮我|麻烦)?\s*重发(?:一下|一次)?[吧吗]?$/u.test(clause.trim())
+  })
+}
+
 // 只从改址判断中去掉切换认证方式的措辞，保留同一句里真正的站点地址修改。
 function loginModeDescription(text) {
   return text.replace(/(?:切换|更换|替换|换|修改|改)(?:个|一下)?\s*(?:登[录陆]方式)?\s*(?:为|成|到|用)?\s*(?:短信|邮箱|邮件)?(?:验证码|密码|账号密码|一次性口令|otp)(?:方式)?/giu, ' 使用登录方式 ')
@@ -178,12 +196,29 @@ function continuesLogin(description, previousName) {
   return !/登[录陆](?:一下|下)?\s*(?!本站|呢|吧|吗|行不行|可以|好不好|看看|后|并|再|然后|就|一[下次]|试试|方式|模式|流程|成功|失败|出错|错了)(?:[\p{L}\p{N}_.-]+)(?=[\s，,。；;！!？?]|$)/u.test(scope)
 }
 
-// 多账号操作只采用当轮真人给出的新账号意图或稳定编号。
+// 明确点名时保留原始称呼。长数字或邮箱属于本机私有输入，不能作为普通账号标签分派。
+function accountLabel(words) {
+  const literal = words.match(/(?:账号|身份)\s*[“「"]([^”」"]{1,40})[”」"]/u)
+  if (literal) return literal[1]
+  const before = words.match(/(?:使用|用|选择|以|换成|切换到)\s*([\p{L}\p{N}_-]{1,32}?(?:账[号户]|身份))(?=的|来|去|重|登[录陆]|查|看|\s|[,，。；;]|$)/u)
+  if (before && !/^(?:新|另一|其他|上次|本次|当前|指定|保存|已有|已存|这个|该|之前|同一|原来|默认|一个|此)(?:的|个)?(?:账[号户]|身份)$/u.test(before[1])) return before[1]
+  return words.match(/(?:使用|用|以)\s*(?:账号|身份)\s+([\p{L}\p{N}_.-]{1,40})(?=\s+|[,，。；;]|$)/u)?.[1] ?? null
+}
+
+// 多账号操作采用同一条真人消息里的新账号、稳定编号或清楚点名的安全别名。
 function requestedAccount(words, args) {
   const numbers = [...words.matchAll(/(?:账号|身份)\s*#?\s*([0-9]+)/gu)].map(match => Number(match[1]))
   const wantsNew = !numbers.length && /(?:新增|添加|另|其他|新|更换|切换|换)(?:一个|一组|个|一)?(?:账[号户]|身份)/u.test(words)
   if (Boolean(args.new_account) !== wantsNew) return false
-  return numbers.length ? numbers.every(number => number > 0 && number === args.account_number) : args.account_number == null
+  if (numbers.length) return args.account_label == null && numbers.every(number => number > 0 && number === args.account_number)
+  if (args.account_number != null) return false
+  const wanted = wantsNew ? null : accountLabel(words)
+  if (wanted) return /^[\p{L}\p{N}_. -]{1,40}$/u.test(wanted) && !/\d{7}/u.test(wanted) && args.account_label === wanted
+  if (args.account_label == null) return true
+  if (typeof args.account_label !== 'string' || !/^[\p{L}\p{N}_. -]{1,40}$/u.test(args.account_label) || /\d{7}/u.test(args.account_label)) return false
+  // 用户的自定义称呼也可独立成词，如“用华东运营登录”；数字和邮箱使用私有引用。
+  const literal = args.account_label.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')
+  return new RegExp('(?:用|以|选择|账号|身份)\\s*[“「"]?' + literal + '[”」"]?\\s*(?:的|来|去|重新)?(?:密码|验证码|账号密码)?登[录陆]', 'u').test(words)
 }
 
 // 从当前指令构造允许分派的操作；按名称读取时绝不让模型补网址。
@@ -233,10 +268,10 @@ function taskStartIssue(grant, args, currentTarget) {
   // 切换本站的登录方式、身份或操作目标都可以新开浏览器；修改站点地址走独立更新入口。
   const editsAddress = /(?:地址|网址|域名|入口).{0,12}(?:改|换|更新|变更)|(?:改|换|更新|变更).{0,12}(?:地址|网址|域名|入口)|(?:为|成)\s*\uFFFC/u.test(intent)
   if (changeIntent(intent) !== 'read' && (!grant.login || editsAddress) || login && !grant.login) return deniedStart
-  if (grant.verification && (!login || args.login_method !== 'verification_code')) {
-    return '用户明确选择验证码登录。请用 atlas_start_task 并传 login=true、login_method="verification_code"。'
+  if (grant.method && (!login || args.login_method !== grant.method)) {
+    return '用户已指定登录方式。请用 atlas_start_task 并传 login=true、login_method="' + grant.method + '"。'
   }
-  if (args.login_method != null && (!grant.verification || args.login_method !== 'verification_code')) return deniedStart
+  if (args.login_method != null && args.login_method !== grant.method) return deniedStart
   if (target.urls.size || named) {
     if (previous != null || target.urls.size && !target.urls.has(url) || !target.urls.size && url || site && !named) return deniedStart
   } else if (grant.login) {
@@ -252,7 +287,7 @@ function taskStartIssue(grant, args, currentTarget) {
       if (previous !== saved.run_id || url || site) return deniedStart
     } else if (url ? url !== prior.url || site && site !== prior.siteName : !site || site !== prior.siteName) {
       return '请用 atlas_start_task 沿用本次对话已绑定的目标，传 previous_run_id="' + saved.run_id
-        + '"，省略 url、site_name 和 environment。' + (grant.verification ? '保留 login=true、login_method="verification_code"。' : '')
+        + '"，省略 url、site_name 和 environment。' + (grant.method ? '保留 login=true、login_method="' + grant.method + '"。' : '')
     }
   } else {
     if (previous != null || site || url) return deniedStart
@@ -342,7 +377,7 @@ function siteResult(state, event) {
 }
 
 // 原生 Web 的 user/message 带有由会话控制器写入的用户来源和 requestId；网页、模型及回放均不能登记。
-export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBrowserTarget} = {}) {
+export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBrowserTarget, checkAccountRef = ownsAccountRef} = {}) {
   const bindCard = privateCards(ctx)
   const sessions = new WeakMap()
   ctx.on('session/event', (session, event) => {
@@ -361,6 +396,10 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
         if (record && runFormat.test(record.run_id) && (call.name === startTask || record.run_id === call.runId)) {
           if (call.name === startTask && ['running','waiting'].includes(record.status)
               && checkBinding('bind_browser', session.id, record.run_id)) {
+            if (state.run !== record.run_id) {
+              delete state.renderRun
+              delete state.renderReplies
+            }
             state.grant.run = record.run_id
             state.run = record.run_id
             if (publicOnly(state.grant.words)) {
@@ -369,13 +408,25 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
             }
           }
           if (state.grant.run === record.run_id && record.needs_account_input === true) bindCard(session.id, record.run_id)
-          if (state.run === record.run_id && call.name === browserStep) {
-            state.waitingForUser = call.action === 'wait_for_user' && record.status === 'waiting'
+          if (state.run === record.run_id && ['running','waiting'].includes(record.status)) {
+            if (record.waiting_for_render === true) state.renderRun = record.run_id
+            else if (record.observation) delete state.renderRun
+          }
+          if (state.run === record.run_id && (call.name === browserStep || call.name === finishTask)) {
+            state.waitingForCode = record.needs_verification_code === true && record.needs_account_input === true
+            state.waitingForUser = record.needs_human_verification === true && !state.renderRun
+            // 仅原运行的真实工具回执能转交卡片中点下的重发授权。页面观察中的文字不能授权重发。
+            if (record.status === 'running' && record.code_resend_requested === true) {
+              state.grant.resendRun = record.run_id
+            }
           }
           if (state.run === record.run_id && ['read','authenticated','blocked','error'].includes(record.status)) {
             state.publicRuns?.delete(record.run_id)
             delete state.run
             delete state.waitingForUser
+            delete state.waitingForCode
+            delete state.renderRun
+            delete state.renderReplies
             delete state.grant.run
           }
         }
@@ -399,12 +450,38 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
     } else {
       delete state.pending
     }
-    const verification = verificationRequested(target.description)
-    state.grant = { words, target, verification, login:loginRequested(target.description) || verification, calls:new Map(), prior:state.last }
+    const method = requestedMethod(target.description)
+    state.grant = { words, target, method, login:loginRequested(target.description) || Boolean(method), calls:new Map(), prior:state.last }
     // 卡片回执和刷新后的明确续办以数据库中绑定的会话为准；聊天里出现另一个运行号不会授予操作权。
     const resume = /^继续浏览器任务\s+([\da-f-]{36})$/iu.exec(words.trim())
-    if (resume && runFormat.test(resume[1]) && checkBinding('owns_browser',session.id,resume[1])) {
+    const resumeOwned = resume && runFormat.test(resume[1]) && checkBinding('owns_browser',session.id,resume[1])
+    // 只把真人独立发出的选择用于已经暂停的原运行；问句、页面文字和暂停前的指令均不授予操作权。
+    const choice = /^(继续(?:等待)?|结束等待|取消等待)[。！!]?$/u.exec(words.trim())
+    if ((choice || resumeOwned) && !state.run) {
+      const saved = lookupTarget(session.id)
+      if (saved?.waiting_for_render === true && runFormat.test(saved.run_id) && (!resume || resume[1] === saved.run_id)
+          && checkBinding('owns_browser',session.id,saved.run_id)) {
+        state.run = state.renderRun = saved.run_id
+        // 宿主重建时只恢复库中已绑定的任务。公开读取未记录更细的授权范围，按匿名处理。
+        if (saved.run_kind !== 'login') {
+          state.publicRuns ??= new Set()
+          state.publicRuns.add(saved.run_id)
+        }
+      }
+    }
+    const renderReply = (choice || resumeOwned) && state.run && (!resume || resume[1] === state.run)
+    const freshRenderReply = renderReply && !state.renderReplies?.has(source.rpcId)
+    if (renderReply) {
+      state.renderReplies ??= new Set()
+      state.renderReplies.add(source.rpcId)
+    }
+    if (freshRenderReply && state.renderRun === state.run) {
+      state.grant.renderAction = resumeOwned || choice[1].startsWith('继续') ? 'continue_render' : 'cancel_render'
+      state.grant.run = state.run
+    } else if (resumeOwned) {
       state.grant.run = state.run = resume[1]
+    } else if (state.run && state.waitingForCode && !target.urls.size && resendRequested(words)) {
+      state.grant.run = state.run
     } else if (state.run && (reply && state.pending?.runId === state.run || state.waitingForUser && !target.urls.size
       && !/(?:暂停|停止|取消|不要继续|别继续|查询运行|查看运行|另一个任务)/u.test(words))) {
       state.grant.run = state.run
@@ -435,14 +512,31 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
     const browserAction = name === browserStep || name === finishTask
     const address = name === startTask ? taskAddress : publicAddress
     const call = {name,siteName:args.site_name ?? null,url:args.url == null ? null : address(args.url),
-      environment:args.environment ?? null,newAccount:args.new_account ?? false,accountNumber:args.account_number,
+      environment:args.environment ?? null,newAccount:args.new_account ?? false,accountNumber:args.account_number,accountLabel:args.account_label,
+      accountRef:args.account_ref,
       login:args.login ?? false,method:args.login_method,previous:args.previous_run_id,
       runId:args.run_id,action:args.action,username:args.username_ref,password:args.password_ref}
     if (browserAction) {
       if (!runFormat.test(args.run_id) || grant.run !== args.run_id) return '此浏览器任务未在当前对话发起或续办。查询历史请使用 get_run。'
-      if (state.publicRuns?.has(args.run_id) && ['credentials','retry_credentials'].includes(args.action)) return '用户只要求匿名浏览，此任务跳过账号输入。'
-      if (name === browserStep && ['credentials','retry_credentials'].includes(args.action) && !pending && args.environment != null) {
+      if (name === browserStep && ['continue_render','cancel_render'].includes(args.action)) {
+        if (grant.renderAction !== args.action || state.renderRun !== args.run_id) return '页面暂停后，请依据用户新回复的“继续等待”或“结束等待”操作。'
+        delete grant.renderAction
+      }
+      if (state.publicRuns?.has(args.run_id) && ['choose_login','credentials','retry_credentials','request_code','resend_code'].includes(args.action)) return '用户只要求匿名浏览，此任务跳过账号输入。'
+      if (args.action === 'resend_code') {
+        if (grant.resent || (grant.resendRun !== args.run_id && !resendRequested(grant.words))) return '需要用户在本机卡选择重新获取，或在对话明确要求重发。'
+        grant.resent = true
+      }
+      if (name === browserStep && ['choose_login','credentials','retry_credentials'].includes(args.action) && !pending && args.environment != null) {
         return '先沿用任务的环境调用，无需自行指定环境。缺少时会展示环境卡。'
+      }
+    }
+    if (name === startTask) {
+      // 环境卡回执可以重试同一引用；首次启动必须在此会话的真人指令中点名本机生成的引用。
+      const expected = pending ? pending.accountRef : grant.words.match(/本机身份引用\s+([0-9a-f-]{36})(?![\da-f-])/iu)?.[1]
+      if ((args.account_ref ?? null) !== (expected ?? null)) return '请只传当前私密点名指令中的 account_ref，本机按该引用确定身份。'
+      if (expected && (!runFormat.test(expected) || args.account_label != null || args.account_number != null || args.new_account || !checkAccountRef(session.id,expected))) {
+        return '本机身份引用已失效或不属于当前对话，请重新使用“私密点名”。'
       }
     }
     if (pending) {
@@ -451,7 +545,7 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
         return (pending.problem ?? '') + choose
       }
       if (pending.name !== name || pending.siteName !== call.siteName || pending.url !== call.url
-          || pending.newAccount !== call.newAccount || pending.accountNumber !== call.accountNumber || pending.login !== call.login
+          || pending.newAccount !== call.newAccount || pending.accountNumber !== call.accountNumber || pending.accountLabel !== call.accountLabel || pending.login !== call.login
           || pending.method !== call.method || pending.previous !== call.previous
           || pending.runId !== call.runId || pending.action !== call.action || pending.username !== call.username || pending.password !== call.password
           || (args.url != null && !call.url) || pending.used || call.environment !== pending.selected) return denied

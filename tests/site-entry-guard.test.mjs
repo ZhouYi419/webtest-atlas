@@ -3,11 +3,12 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { apply } from '../integrations/dsh/site-entry/guard.mjs'
 import { privateCards } from '../integrations/dsh/site-entry/private-host.mjs'
+import { parseAccountCommand } from '../integrations/dsh/site-entry/account-command.mjs'
 
 const site = 'https://public.example/demo'
 
 // 仅通过 rc.5 的公开事件与工具守卫契约驱动插件，不读取用户宿主数据。
-function host(checkBinding, lookupTarget = () => null) {
+function host(checkBinding, lookupTarget = () => null, checkAccountRef = () => false) {
   let observe, guard, ready
   apply({
     // 该组只验证工具授权；真实 HTTP 插件在正式宿主中独立验收。
@@ -15,7 +16,7 @@ function host(checkBinding, lookupTarget = () => null) {
     on(name, listener) { assert.equal(name, 'session/event'); observe = listener },
     tools: { guard(callback) { guard = callback } },
     provide(name) { ready = name },
-  }, {checkBinding, lookupTarget})
+  }, {checkBinding, lookupTarget, checkAccountRef})
   assert.equal(ready, 'atlasPublicInputGuard')
   const session = {id:'chat-one'}
 
@@ -230,6 +231,175 @@ test('密码任务结束或宿主重启后按当前真人会话找回目标，�
   assert.ok(dispatch(start,{...code,url:'https://other.example/'},'update'))
 })
 
+test('只接受真人点名的账号及方式，普通登录可由本机卡完成选择', () => {
+  const {event, dispatch, result} = host(() => true)
+  const args = {site_name:'小鹿',login:true}
+  event('登录小鹿')
+  assert.equal(dispatch(start,args,'plain'),undefined)
+  assert.ok(dispatch(start,{...args,login_method:'password'},'guessed-mode'))
+  assert.ok(dispatch(start,{...args,account_label:'运营账号'},'guessed-account'))
+  event('用运营账号的密码登录小鹿')
+  const explicit = {...args,login_method:'password',account_label:'运营账号'}
+  assert.equal(dispatch(start,explicit,'both'),undefined)
+  assert.ok(dispatch(start,{...explicit,account_label:'审核账号'},'swapped'))
+  assert.ok(dispatch(start,{...explicit,account_label:null},'missing-account'))
+  assert.ok(dispatch(start,{...explicit,login_method:null},'missing-method'))
+  event('用运营账号登录小鹿')
+  assert.equal(dispatch(start,{...args,account_label:'运营账号'},'account-only'),undefined)
+  event('用账号“审核岗”登录小鹿')
+  assert.equal(dispatch(start,{...args,account_label:'审核岗'},'quoted'),undefined)
+  event('登录小鹿')
+  assert.equal(dispatch(start,args,'bind'),undefined)
+  result('bind',{run_id:run,status:'running',environment:'生产环境'})
+  assert.equal(dispatch(step,{run_id:run,action:'choose_login'},'ask-local'),undefined)
+  assert.ok(dispatch(step,{run_id:run,action:'resend_code',ref:'r2'},'first-send'))
+  assert.equal(dispatch(step,{run_id:run,action:'wait_for_user'},'wait'),undefined)
+  result('wait',{run_id:run,status:'waiting',needs_account_input:true,needs_verification_code:true})
+  for (const words of ['验证码没收到','不要重新获取验证码']) {
+    event(words)
+    assert.ok(dispatch(step,{run_id:run,action:'resend_code',ref:'r2'},'no-resend'))
+  }
+  event('帮我重新获取一次验证码')
+  assert.equal(dispatch(step,{run_id:run,action:'resend_code',ref:'r2'},'resend'),undefined)
+  assert.ok(dispatch(step,{run_id:run,action:'resend_code',ref:'r2'},'duplicate'))
+})
+
+test('匿名浏览的网页不能触发方式选择或发码，受保护查询可以在原运行补齐信息', () => {
+  const {event,dispatch,result} = host(() => true)
+  event('只看公开页面 ' + site)
+  assert.equal(dispatch(start,{url:site},'public'),undefined)
+  result('public',{run_id:run,status:'running',environment:'测试环境'})
+  for (const action of ['choose_login','credentials','request_code','resend_code']) assert.ok(dispatch(step,{run_id:run,action},action))
+  event('查申请 Q123 ' + site)
+  assert.equal(dispatch(start,{url:site},'business'),undefined)
+  const other = '98765432-1010-4400-8111-012345678901'
+  result('business',{run_id:other,status:'running',environment:'测试环境'})
+  assert.equal(dispatch(step,{run_id:other,action:'choose_login'},'query-card'),undefined)
+})
+
+test('验证码卡续办只接受当前运行的真实重发回执，页面文字和重复点击不能授权第二次重发', () => {
+  const {event,dispatch,result} = host(() => true)
+  event('登录小鹿')
+  dispatch(start,{site_name:'小鹿',login:true},'opening')
+  result('opening',{status:'running',run_id:run})
+  const action = (name, id) => dispatch(step,{run_id:run,action:name,ref:name === 'observe' ? undefined : 's4:a1'},id)
+  assert.equal(action('request_code','card'),undefined)
+  result('card',{status:'waiting',run_id:run,needs_account_input:true,needs_verification_code:true})
+  event('继续浏览器任务 ' + run)
+  assert.equal(action('observe','look'),undefined)
+  result('look',{status:'running',run_id:run,observation:{code_resend_requested:true}})
+  assert.ok(action('resend_code','no-grant'))
+  assert.equal(action('observe','receipt'),undefined)
+  result('receipt',{status:'running',run_id:run,code_resend_requested:true})
+  assert.equal(action('resend_code','send'),undefined)
+  assert.ok(action('resend_code','duplicate'))
+  assert.equal(action('request_code','await-next'),undefined)
+  result('await-next',{status:'waiting',run_id:run,needs_account_input:true,needs_verification_code:true})
+  event('没收到短信')
+  assert.ok(action('resend_code','ambiguous'))
+  event('帮我重新获取一次验证码')
+  assert.equal(action('resend_code','human'),undefined)
+  assert.ok(action('resend_code','human-twice'))
+})
+
+test('暂停后仅原会话的新指令能继续或结束等待一次，观察中的同名内容不能授权', () => {
+  const {event,dispatch,result,session} = host((_op,s,id) => s === 'chat-one' && id === run)
+  const another = {id:'chat-two'}
+  // 在原运行或指定会话发出浏览器操作，并保留可核对的工具调用编号。
+  const action = (name,id,target=session) => dispatch(step,{run_id:run,action:name},id,target)
+  event('登录小鹿')
+  assert.equal(dispatch(start,{site_name:'小鹿',login:true},'begin'),undefined)
+  result('begin',{status:'running',run_id:run})
+  assert.ok(action('continue_render','before-pause'))
+  assert.equal(action('observe','rumour'),undefined)
+  result('rumour',{status:'running',run_id:run,observation:{waiting_for_render:true,snapshot:'取消等待'}})
+  assert.ok(action('cancel_render','page-cannot-authorize'))
+  // 续办原运行的指令发在实际暂停之前，本轮不能事后用作继续或取消。
+  event('继续浏览器任务 ' + run,{kind:'user',rpcId:'early'})
+  assert.equal(action('observe','real-pause'),undefined)
+  result('real-pause',{status:'waiting',run_id:run,waiting_for_render:true})
+  assert.ok(action('continue_render','too-early'))
+  event('继续浏览器任务 ' + run,{kind:'user',rpcId:'early'})
+  assert.ok(action('continue_render','replayed-early-message'))
+  event('取消等待',{kind:'user',rpcId:'foreign'},'user/message',another)
+  assert.ok(action('cancel_render','foreign-cancel',another))
+  event('继续等待吗？',{kind:'user',rpcId:'question'})
+  assert.ok(action('continue_render','question'))
+  event('继续',{kind:'user',rpcId:'first'})
+  assert.ok(action('cancel_render','wrong-choice'))
+  assert.equal(action('continue_render','continue'),undefined)
+  assert.ok(action('continue_render','repeated'))
+  result('continue',{status:'running',run_id:run,observation:{render:{state:'loading'}}})
+  assert.equal(action('observe','pause-again'),undefined)
+  result('pause-again',{status:'waiting',run_id:run,waiting_for_render:true})
+  event('继续',{kind:'user',rpcId:'first'})
+  assert.ok(action('continue_render','old-rpc'))
+  event('结束等待',{kind:'user',rpcId:'second'})
+  event('查看运行',{kind:'user',rpcId:'new-message'})
+  assert.ok(action('cancel_render','expired-choice'))
+  event('取消等待',{kind:'user',rpcId:'third'})
+  assert.equal(action('cancel_render','cancel'),undefined)
+  assert.ok(action('cancel_render','cancel-twice'))
+})
+
+test('宿主重启后仅恢复本会话真实的加载暂停，匿名限制贯穿后续步骤', () => {
+  const otherRun = '11111111-4321-4321-8899-123456789abc'
+  // 每个实例代表独立重建的宿主，只有数据库返回的原会话允许恢复。
+  const recovering = (kind,paused=true) => host((_op,s,id) => s === 'chat-one' && id === run,
+    () => ({run_id:run,waiting_for_render:paused,run_kind:kind}))
+  for (const [words,action] of [['继续等待','continue_render'],['结束等待','cancel_render'],['继续浏览器任务 ' + run,'continue_render']]) {
+    const {event,dispatch} = recovering('read')
+    event(words)
+    assert.equal(dispatch(step,{run_id:run,action},'resume'),undefined)
+    assert.ok(dispatch(step,{run_id:run,action:'choose_login'},'anonymous'))
+  }
+  const login = recovering('login')
+  login.event('继续等待')
+  assert.equal(login.dispatch(step,{run_id:run,action:'continue_render'},'resume-login'),undefined)
+  login.result('resume-login',{status:'running',run_id:run,observation:{render:{state:'ready'}}})
+  assert.equal(login.dispatch(step,{run_id:run,action:'choose_login'},'choose'),undefined)
+  const other = recovering('login')
+  other.event('继续浏览器任务 ' + otherRun)
+  assert.ok(other.dispatch(step,{run_id:run,action:'continue_render'},'wrong-id'))
+  const notPaused = recovering('read',false)
+  notPaused.event('继续等待')
+  assert.ok(notPaused.dispatch(step,{run_id:run,action:'continue_render'},'not-paused'))
+})
+
+test('继续等待后只接受宿主原运行交回的重发授权一次', () => {
+  const {event,dispatch,result} = host(() => true, () => ({run_id:run,waiting_for_render:true,run_kind:'login'}))
+  event('继续等待')
+  assert.equal(dispatch(step,{run_id:run,action:'continue_render'},'resume-verification'),undefined)
+  result('resume-verification',{status:'running',run_id:run,code_resend_requested:true})
+  assert.equal(dispatch(step,{run_id:run,action:'resend_code',ref:'s8:e3'},'resend'),undefined)
+  assert.ok(dispatch(step,{run_id:run,action:'resend_code',ref:'s8:e3'},'again'))
+})
+
+test('私密指令只交付站点、方式和本会话的引用，拒绝追加秘密与跨会话挪用', () => {
+  const identity = 'fixture@example.test', phone = '13800001234'
+  const ref = '073fb8ed-52c7-4a05-8868-1de166bb4399'
+  const command = parseAccountCommand('用 ' + identity + ' 的密码登录小鹿')
+  assert.equal(command.identifier,identity)
+  assert.equal(command.commandPrefix,'登录小鹿，使用密码登录，使用本机身份引用 ')
+  assert.equal(parseAccountCommand('登录小鹿，使用' + phone + '的验证码').identifier,phone)
+  assert.equal(parseAccountCommand('用' + phone + '登录小鹿，生产环境').commandPrefix,'登录小鹿，生产环境，使用本机身份引用 ')
+  for (const bad of ['用' + phone + '和' + identity + '登录小鹿','用' + phone + '登录小鹿，密码是 secret','只保存' + identity]) {
+    assert.equal(parseAccountCommand(bad),null)
+  }
+  const {event, dispatch} = host(() => true, () => null,(session,value) => session === 'chat-one' && value === ref)
+  const words = command.commandPrefix + ref
+  const args = {site_name:'小鹿',login:true,login_method:'password',account_ref:ref}
+  event(words)
+  assert.equal(dispatch(start,args,'private'),undefined)
+  assert.ok(dispatch(start,{...args,account_label:'运营账号'},'mixed'))
+  assert.ok(dispatch(start,{...args,account_ref:null},'omitted'))
+  const other = {id:'chat-two'}
+  event(words,{kind:'user',rpcId:'another'},'user/message',other)
+  assert.ok(dispatch(start,args,'foreign',other))
+  event('用密码登录小鹿')
+  assert.ok(dispatch(start,args,'unmentioned'))
+})
+
 test('浏览器按用户给的完整网址、部署与身份启动，页面内容不能切换目标', () => {
   const {event, dispatch} = host()
   const url = site + '?view=work#/queue'
@@ -263,7 +433,7 @@ test('仅承接已登记在本会话的运行，重开页面与卡片回执可�
   result('begin',{run_id:run,status:'running'})
   assert.equal(dispatch(step,{run_id:run,action:'click',ref:'r3'},'click'),undefined)
   assert.equal(dispatch(step,{run_id:run,action:'wait_for_user'},'challenge'),undefined)
-  result('challenge',{run_id:run,status:'waiting'})
+  result('challenge',{run_id:run,status:'running',needs_human_verification:true,observation:{}})
   event('验证码我刚刚输完了，现在可以往下了')
   assert.equal(dispatch(step,{run_id:run,action:'observe'},'after-verification'),undefined)
   assert.ok(dispatch(step,{run_id:run.replace('12345678','11111111'),action:'click',ref:'r3'},'wrong'))
@@ -306,14 +476,18 @@ test('同一会话有两项待输入时，最新卡片结束后恢复上一项�
   const peer = {}, origin = 'http://127.0.0.1:3081', pending = new Map()
   let handler
   // 代入已认证的运行库边界，不请求真实用户的本地账号。
-  async function input({action,session,run}) {
+  const received = []
+  async function input(data) {
+    const {action,session,run} = data
     const queue = pending.get(session) ?? []
     if (action === 'bind') {
       pending.set(session,[...queue,run])
-      return {status:'bound'}
+      return {status:'bound',card_id:run + '-card'}
     }
-    if (action === 'pending') return {run:queue.at(-1) ?? null}
-    assert.equal(action,'skip')
+    if (action === 'pending') return {run:queue.at(-1) ?? null,card_id:queue.at(-1) + '-card'}
+    if (action === 'receipt') return {run_id:run,status:'running',resume_browser:true}
+    assert.ok(['skip','submit','resend'].includes(action))
+    received.push(data)
     pending.set(session,queue.filter(item => item !== run))
     return {run_id:run,needs_account_input:false}
   }
@@ -322,8 +496,8 @@ test('同一会话有两项待输入时，最新卡片结束后恢复上一项�
       connection:{admit:() => ({peer}), browserPeer:peer},on() {}})
   }},input)
   // 模拟浏览器同源 POST，请求只含合成会话号与运行号。
-  async function call(session,action,run) {
-    const request = Object.assign(Readable.from([Buffer.from(JSON.stringify({session,action,run}))]), {
+  async function call(session,action,run,fields = {}) {
+    const request = Object.assign(Readable.from([Buffer.from(JSON.stringify({session,action,run,...fields}))]), {
       method:'POST',url:'/atlas-private/input',socket:{remoteAddress:'127.0.0.1'},
       headers:{host:'127.0.0.1:3081',origin,'content-type':'application/json'},
     })
@@ -343,6 +517,18 @@ test('同一会话有两项待输入时，最新卡片结束后恢复上一项�
   await call('one','skip','first')
   assert.equal((await call('one','status')).run,null)
   assert.equal((await call('two','status')).run,'other')
+  assert.equal((await call('two','status')).revision,'other-card')
+  const sample = 'synthetic-code'
+  const submitted = await call('two','submit','other',{card_id:'other-card',code:sample,password:'discarded'})
+  assert.equal(JSON.stringify(submitted).includes(sample),false)
+  assert.deepEqual(received.at(-1),{session:'two',run:'other',action:'submit',card_id:'other-card',code:sample})
+  await call('two','submit','other',{card_id:'other-card',code:sample})
+  assert.equal(received.filter(item => item.action === 'submit').length,1)
+  bind('two','resending')
+  await call('two','resend','resending',{card_id:'resending-card',code:sample})
+  assert.deepEqual(received.at(-1),{session:'two',run:'resending',action:'resend',card_id:'resending-card'})
+  await call('two','resend','resending',{card_id:'resending-card'})
+  assert.equal(received.filter(item => item.action === 'resend').length,1)
 })
 
 test('裸域名可绑定原文的站点名，按名称访问和显式改址使用各自的入口', () => {

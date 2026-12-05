@@ -11,6 +11,7 @@ from stdio import restore_driver_options
 
 from webtest_atlas.store import RunStoreVersionError, Store
 from webtest_atlas.site_config import SiteConfigError
+from webtest_atlas.private_account_refs import handle_account_ref
 from webtest_atlas.task_accounts import CARD_READ_ACTIONS, private_task
 
 
@@ -26,9 +27,11 @@ def handle_input(data: dict, path: Path) -> dict:
             return no_card
         raise SiteConfigError("本机运行库尚未就绪，请先从当前版本的 DSH 宿主发起任务。") from None
     try:
+        if action in {"reserve_account_ref", "owns_account_ref"}:
+            return handle_account_ref(store, data)
         result = private_task(store, data, run)
     except RunStoreVersionError as exc:
-        if action in CARD_READ_ACTIONS and exc.version in (0, 2):
+        if action in CARD_READ_ACTIONS and exc.version in (0, 2, 3):
             return no_card
         raise
     return no_card if result is None else result

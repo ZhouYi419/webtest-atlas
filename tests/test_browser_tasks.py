@@ -7,25 +7,42 @@ from contextlib import closing
 import pytest
 
 from webtest_atlas import browser_tasks as tasks
-from webtest_atlas.site_config import SiteConfigError
-from webtest_atlas.store import Store
+from webtest_atlas.site_config import SiteConfigError, _seal
+from webtest_atlas.store import RUN_STORE_VERSION, Store
 from webtest_atlas.task_accounts import private_task
 
 
-def test_upgrade_keeps_finished_run_and_its_steps(tmp_path):
-    """向已有第二版运行库添加浏览器表时，原 ID 仍查回同一站点、结果和步骤。"""
+@pytest.mark.parametrize("old_version", [2, 3])
+def test_upgrade_keeps_finished_run_and_its_steps(tmp_path, monkeypatch, old_version):
+    """从历史结构增量加入当前登录选择，原运行及步骤仍可查，未验证过的方式保持未知。"""
     path = tmp_path / "atlas.sqlite3"
-    store = Store(path)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(Store, "_add_login_choices", staticmethod(lambda db: db.execute(f"PRAGMA user_version={RUN_STORE_VERSION}")))
+        store = Store(path)
     run, _ = store.begin_site_read("https://example.test/", "测试环境")
     store.finish(run, "read", "已取得公开结果。", "入口", None)
     original = store.get(run)
     with closing(sqlite3.connect(path)) as db, db:
-        for table in ("query_methods", "browser_tasks", "browser_entries"):
-            db.execute("DROP TABLE " + table)
-        db.execute("PRAGMA user_version=2")
+        target = db.execute("SELECT target_key FROM runs WHERE run_id=?", (run,)).fetchone()[0]
+        for number in (1, 2):
+            account = "synthetic-" + str(number)
+            db.execute("INSERT INTO deployment_accounts VALUES(?,?,?,?,?,?,?)", (
+                account, target, number, _seal({"name": account}, account + "/name"),
+                _seal({"password": "test", "login": "https://example.test"}, account + "/password"),
+                _seal({"cookies": []}, account + "/session"), number))
+        existing = db.execute("SELECT * FROM deployment_accounts ORDER BY number").fetchall()
+        if old_version == 2:
+            for table in ("query_methods", "browser_tasks", "browser_entries"):
+                db.execute("DROP TABLE " + table)
+        db.execute(f"PRAGMA user_version={old_version}")
     assert Store(path).get(run) == original
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == RUN_STORE_VERSION
+        migrated = db.execute("""SELECT account_id,deployment_id,number,username,credentials,session,revision
+                               FROM deployment_accounts ORDER BY number""").fetchall()
+        assert migrated == existing
+        assert db.execute("SELECT count(*) FROM deployment_accounts WHERE last_method IS NULL AND last_run IS NULL").fetchone()[0] == 2
+        assert db.execute("SELECT count(*) FROM private_account_refs").fetchone()[0] == 0
 
 
 def test_result_evidence_across_nodes():
@@ -40,6 +57,93 @@ def test_result_evidence_across_nodes():
     for wrong in (["申请编号 A-01", "本次回执 ACK-08"], "s5:e4", "已完成"):
         with pytest.raises(SiteConfigError):
             tasks.visible_evidence(obs, wrong)
+
+
+@pytest.mark.parametrize(("login", "paused_status"), [(True, "waiting"), (False, "running")])
+def test_render_pause_preserves_window_and_explicit_resume(tmp_path, monkeypatch, login, paused_status):
+    """模拟慢页、结案请求与继续等待，核对运行归属、等待历史及页面恢复后的真实结果。"""
+    store = Store(tmp_path / "atlas.sqlite3")
+    handle = {"pid": os.getpid(), "port": 1, "token": "local"}
+    blank = {"title": "测试入口", "snapshot": "", "render": {"state": "loading", "signal": "blank", "waited_seconds": 6}}
+    paused = {**blank, "render": {"state": "timed_out", "signal": "blank", "waited_seconds": 60}}
+    ready = {**blank, "snapshot": '- textbox "手机号"', "render": {"state": "ready", "signal": "interactive", "waited_seconds": 61}}
+    waits, closed = [], []
+
+    def wait_for_render(connection, *, restart):
+        """计数实际等待调用，用同一个连接在明确续等时交还加载完成的表单。"""
+        assert connection == handle
+        waits.append(restart)
+        return ready if restart else paused
+
+    monkeypatch.setattr(tasks.browser, "start_browser", lambda *args, **kwargs: (handle, blank))
+    monkeypatch.setattr(tasks.browser, "wait_for_render", wait_for_render)
+    monkeypatch.setattr(tasks.browser, "close_browser", closed.append)
+    first = tasks.start_task(store, "https://slow.example.test/", environment="测试环境", login=login)
+    run = first["run_id"]
+    private_task(store, {"session": "slow-chat", "action": "bind_browser"}, run)
+    result = tasks.finish_task(store, run, "blocked", "测试入口")
+    assert result["waiting_for_render"] and result["status"] == paused_status and "60 秒" in result["reason"]
+    assert tasks.step_task(store, run, "observe")["waiting_for_render"] and waits == [False] and not closed
+    last = {"session": "slow-chat", "action": "last_browser_target"}
+    assert private_task(store, last, None)["waiting_for_render"]
+    assert private_task(store, {**last, "session": "another-chat"}, None) == {}
+    assert tasks.step_task(store, run, "continue_render")["observation"] == ready and waits == [False, True]
+    assert "waiting_for_render" not in private_task(store, last, None)
+    monkeypatch.setattr(tasks.browser, "browser_action", lambda connection, action: ready)
+    for old_title in ("测试入口", "测试入"):
+        rejected = tasks.finish_task(store, run, "blocked", old_title)
+        assert rejected["status"] == "running" and rejected["observation"] == ready and not closed
+    final = tasks.finish_task(store, run, "found", "手机号")
+    assert final["status"] == "read" and closed == [handle]
+    assert any("60 秒" in step["detail"] for step in final["steps"])
+
+
+def test_render_wait_does_not_replay_click_and_accepts_real_http_failure(tmp_path, monkeypatch):
+    """工作页加载中收到重复点击只观察；随后允许用真实主文档 HTTP 错误结束任务。"""
+    store = Store(tmp_path / "atlas.sqlite3")
+    handle = {"pid": os.getpid(), "port": 1, "token": "local"}
+    blank = {"title": "读取中", "snapshot": "", "render": {"state": "loading", "signal": "loading_indicator", "waited_seconds": 6}}
+    error = {"title": "HTTP 503", "snapshot": "", "render": {"state": "ready", "signal": "http_error",
+                                                               "http_status": 503, "waited_seconds": 20}}
+    calls = []
+    monkeypatch.setattr(tasks.browser, "start_browser", lambda *args, **kwargs: (handle, blank))
+    monkeypatch.setattr(tasks.browser, "wait_for_render", lambda connection, *, restart: error)
+    monkeypatch.setattr(tasks.browser, "browser_action", lambda connection, action: calls.append(action) or error)
+    monkeypatch.setattr(tasks.browser, "close_browser", lambda connection: None)
+    run = tasks.start_task(store, "https://slow.example.test/")["run_id"]
+    refreshed = tasks.step_task(store, run, "click", ref="old")
+    assert refreshed["status"] == "running" and refreshed["observation"] == error and not calls
+    result = tasks.finish_task(store, run, "blocked", "HTTP 503")
+    assert calls == ["observe"] and result["outcome"] == "blocked" and "503" in result["reason"]
+
+
+def test_explicit_cancel_closes_only_paused_window(tmp_path, monkeypatch):
+    """达到等待时限并收到结束指令后只关一次，历史可按原号查询。"""
+    store = Store(tmp_path / "atlas.sqlite3")
+    handle = {"pid": os.getpid(), "port": 1, "token": "local"}
+    paused = {"title": "等候", "snapshot": "", "render": {"state": "timed_out", "signal": "blank", "waited_seconds": 62}}
+    closed = []
+    monkeypatch.setattr(tasks.browser, "start_browser", lambda *args, **kwargs: (handle, paused))
+    monkeypatch.setattr(tasks.browser, "close_browser", closed.append)
+    run = tasks.start_task(store, "https://slow.example.test/")["run_id"]
+    assert tasks.step_task(store, run, "cancel_render")["outcome"] == "skipped"
+    assert tasks.step_task(store, run, "cancel_render")["outcome"] == "skipped" and closed == [handle]
+
+
+@pytest.mark.parametrize("check", ["confirm_login", "finish"])
+def test_live_login_check_observes_pending_navigation(tmp_path, monkeypatch, check):
+    """上一步表单已就绪，但提交后读取到空壳时保留现场，等受保护页面加载后再核实。"""
+    store = Store(tmp_path / "atlas.sqlite3")
+    handle = {"pid": os.getpid(), "port": 1, "token": "local"}
+    before = {"title": "业务入口", "snapshot": '- button "登录"', "render": {"state": "ready", "signal": "interactive"}}
+    loading = {"title": "工作台", "snapshot": "", "render": {"state": "loading", "signal": "blank", "waited_seconds": 6}}
+    monkeypatch.setattr(tasks.browser, "start_browser", lambda *args, **kwargs: (handle, before))
+    monkeypatch.setattr(tasks.browser, "browser_action", lambda connection, action: loading)
+    run = tasks.start_task(store, "https://slow.example.test/", environment="测试环境", login=True)["run_id"]
+    result = (tasks.finish_task(store, run, "authenticated", "工作台") if check == "finish" else
+              tasks.step_task(store, run, "confirm_login", value="工作台"))
+    assert result["status"] == "running" and result["observation"] == loading
+    assert store.get(run)["finished_at"] is None
 
 
 def test_task_busy_then_resumes_and_preserves_opaque_url(tmp_path, monkeypatch):

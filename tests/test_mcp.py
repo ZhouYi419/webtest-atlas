@@ -15,6 +15,7 @@ import pytest
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from webtest_atlas.store import RUN_STORE_VERSION
 
 
 @asynccontextmanager
@@ -76,7 +77,7 @@ def test_incompatible_run_database_explains_version_before_creating_login(tmp_pa
             login = await call(session, "atlas_start_task", {"url": "http://127.0.0.1:1/", "login": True})
             history = await call(session, "get_run", {"run_id": str(uuid4())})
             assert login == history
-            assert login["status"] == "error" and "9" in login["reason"] and "3" in login["reason"]
+            assert login["status"] == "error" and "9" in login["reason"] and f"需要版本 {RUN_STORE_VERSION}" in login["reason"]
             assert "权限" not in login["reason"] and "run_id" not in login
             for name, args in (
                 ("login_site", {}), ("read_demo_page", {}), ("open_site", {"url": "http://127.0.0.1:1/"}),

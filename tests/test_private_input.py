@@ -58,7 +58,8 @@ def test_private_card_reads_share_existing_writer(tmp_path):
     with store._transaction() as db:
         db.execute("""INSERT INTO browser_tasks(run_id,deployment_id,phase,new_account,login_origin,private_fields)
                     SELECT run_id,target_key,'input',0,'https://example.test',? FROM runs WHERE run_id=?""",
-                   (_seal({"username_ref": "s1:e1", "password_ref": "s1:e2"}, run + "/fields"), run))
+                   (_seal({"username_ref": "s1:e1", "password_ref": "s1:e2", "methods": ["password"],
+                           "fixed_method": "password", "card_id": "test-card"}, run + "/fields"), run))
     assert request(path, "bind_browser", run) == {"status": "bound"}
     with store._transaction(mode="ro") as reader, pytest.raises(sqlite3.OperationalError) as denied:
         reader.execute("UPDATE browser_tasks SET session_id='read-only' WHERE run_id=?", (run,))
@@ -66,10 +67,10 @@ def test_private_card_reads_share_existing_writer(tmp_path):
     with closing(sqlite3.connect(path)) as writer:
         writer.execute("BEGIN IMMEDIATE")
         writer.execute("UPDATE browser_tasks SET session_id='uncommitted-other-session' WHERE run_id=?", (run,))
-        assert request(path, "pending") == {"run": run}
+        assert request(path, "pending") == {"run": run, "card_id": "test-card"}
         assert request(path, "card", run)["status"] == "input"
         assert request(path, "owns_browser", run) == {"status": "bound"}
-        assert request(path, "bind", run) == {"status": "bound"}
+        assert request(path, "bind", run) == {"status": "bound", "card_id": "test-card"}
         writer.rollback()
     with store._transaction() as db:
         db.execute("UPDATE browser_tasks SET phase='ready' WHERE run_id=?", (run,))

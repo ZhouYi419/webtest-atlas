@@ -117,6 +117,12 @@ def request_identity(store, run, observed, *, retry=False):
 
 def card(store, run, action, *, session="原对话", **values):
     """模拟已认证私有接收端把当前会话的卡片字段交给运行服务。"""
+    if action in {"submit", "skip", "resend"}:
+        current = private_task(store, {"action": "card", "session": session}, run)
+        if current.get("status") == "input":
+            values.setdefault("card_id", current["card_id"])
+            if action == "submit" and current["purpose"] != "verification_code":
+                values.setdefault("method", current["fixed_method"])
     return private_task(store, {"action": action, "session": session, **values}, run)
 
 
@@ -188,7 +194,7 @@ def test_protected_detail_retries_same_identity_and_reuses_only_selected_account
             assert options["selected"] is None and [item["number"] for item in options["accounts"]] == [1, 2]
             with server.lock:
                 before = set(server.sessions)
-            card(store, choose_run, "submit", account=account)
+            card(store, choose_run, "submit", account=account, reuse=True)
             recovered = step_task(store, choose_run, "observe")
             assert "申请详情 · 经办视图" in recovered["observation"]["snapshot"]
             with server.lock:
@@ -196,6 +202,8 @@ def test_protected_detail_retries_same_identity_and_reuses_only_selected_account
             reused = finish_task(store, choose_run, "found", "申请详情 · 经办视图", auth_evidence="申请详情 · 经办视图")
             explicit = start_task(store, site_name="青河", login=True, account_number=2)
             assert {m["source_run"] for m in explicit["knowledge"]} == {another}
+            restored_page = request_identity(store, explicit["run_id"], explicit)
+            assert "申请详情 · 复核视图" in restored_page["observation"]["snapshot"]
             restored = finish_task(store, explicit["run_id"], "found", "申请详情 · 复核视图", auth_evidence="申请详情 · 复核视图")
             for secret in (*first, *second, "invalid-synthetic"):
                 assert secret.encode() not in path.read_bytes()

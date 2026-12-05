@@ -1,15 +1,43 @@
 <!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>站点登录</title>
 <style>
-:root{color-scheme:light dark;font:14px/1.45 system-ui,"Microsoft YaHei",sans-serif}*{box-sizing:border-box}body{margin:0;padding:4px 8px}main{max-width:700px;margin:auto;padding:12px 14px;border:1px solid color-mix(in srgb,CanvasText 20%,transparent);border-radius:12px;background:Canvas;color:CanvasText}
-h2{font:600 15px/1.3 system-ui;margin:0}p{margin:3px 0 8px;overflow-wrap:anywhere}#target{color:GrayText;font-size:12px}.fields{display:flex;gap:8px;flex-wrap:wrap}label{flex:1;min-width:120px;font-size:12px}input,select{width:100%;padding:5px 7px;border:1px solid GrayText;border-radius:5px;background:Field;color:FieldText}button,input,select{font:inherit}button{padding:5px 12px;border-radius:6px;cursor:pointer;border:1px solid GrayText;background:ButtonFace;color:ButtonText}button[type=submit]{background:CanvasText;color:Canvas}button:disabled{opacity:.55}footer{display:flex;gap:8px;margin-top:8px}output{display:block;font-size:12px;margin-top:4px}[hidden]{display:none!important}
-button[type=submit]{background:#315dd9;color:white;border-color:#315dd9}
-input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid #557bed;outline-offset:2px}
-</style>
-<main><h2>登录站点</h2><p id="target"></p>
-<form autocomplete="off"><label id="choices" hidden>使用账号<select id="account"></select></label>
-<div class="fields"><label id="name" hidden><span id="name-label">账号</span><input id="username" maxlength="200" autocomplete="off" spellcheck="false"></label>
-<label id="secret" hidden>密码<input id="password" type="password" maxlength="2048" autocomplete="off"></label></div>
-<footer><button type="submit" disabled>继续</button><button id="skip" type="button" disabled>暂时跳过</button></footer>
-<output role="status" aria-live="polite"></output></form></main><script src="/atlas-private/card.js"></script></html>
+:root{color-scheme:light dark;font:14px/1.5 system-ui,"Microsoft YaHei UI",sans-serif;--line:color-mix(in srgb,CanvasText 23%,Canvas);--soft:color-mix(in srgb,CanvasText 5%,Canvas);--accent:#315bd6}
+*{box-sizing:border-box}body{margin:0;padding:4px 8px}main{max-width:746px;margin:auto;padding:16px 19px;border:1px solid var(--line);border-radius:14px;background:Canvas;color:CanvasText}
+h2{font-size:17px;line-height:1.4;font-weight:650;margin:0}p{margin:0;overflow-wrap:anywhere}#target{margin:3px 0 0;color:GrayText;font-size:13px}
+fieldset{border:0;margin:13px 0 0;padding:0;min-width:0}legend,label{font-size:13px;font-weight:550}legend{padding:0 0 5px}
+button,input,select{font:inherit}button{padding:6px 12px;border-radius:8px;cursor:pointer;border:1px solid var(--line);background:Canvas;color:CanvasText}
+button:not(:disabled):hover{background:var(--soft)}button:disabled{opacity:.55;cursor:default}
+.choices,footer{display:flex;gap:7px;flex-wrap:wrap}.choices button{display:inline-flex;align-items:center;gap:7px}
+.choices button:before{content:"";box-sizing:border-box;width:14px;height:14px;border:1px solid GrayText;border-radius:50%}
+.choices button[aria-pressed=true]{border-color:#809cf0;background:color-mix(in srgb,var(--accent) 8%,Canvas)}
+.choices button[aria-pressed=true]:before{border:4px solid var(--accent)}
+#summary{padding:9px 11px;margin-top:12px;border-radius:8px;background:var(--soft);overflow-wrap:anywhere}
+#summary strong{font-size:14px}#summary span{color:GrayText;font-size:13px;display:block;margin-top:2px}
+#note:not(:empty){margin-top:9px;color:CanvasText;font-size:13px}
+#choices{display:block;margin-top:12px}.fields{display:flex;gap:8px 12px;flex-wrap:wrap}.fields label{flex:1 1 152px;min-width:0;margin-top:9px}
+input,select{display:block;width:100%;margin-top:5px;min-height:36px;padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:Field;color:FieldText}
+footer{margin-top:15px}button[type=submit],button[type=submit]:hover{border-color:var(--accent);background:var(--accent);color:white}
+#code-field input{max-width:320px;letter-spacing:.14em}#code-field input::placeholder{letter-spacing:normal}
+output{display:block;font-size:13px;overflow-wrap:anywhere}output:not(:empty){margin-top:8px}
+input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid #6686ed;outline-offset:2px}[hidden]{display:none!important}
+@media(max-width:440px){main{padding:13px 14px}.fields{display:block}.fields label{display:block}}
+</style></head>
+<body><main><h2 id="title">登录站点</h2><p id="target"></p><form autocomplete="off">
+<p id="note"></p>
+<div id="summary" hidden><strong></strong><span></span></div>
+<fieldset id="methods" hidden><legend>登录方式</legend><div class="choices">
+<button type="button" data-method="password" aria-pressed="false">密码登录</button>
+<button type="button" data-method="verification_code" aria-pressed="false">验证码登录</button>
+</div></fieldset>
+<label id="choices" hidden>使用账号<select id="account"></select></label>
+<div class="fields">
+<label id="name" hidden><span id="name-label">账号</span><input id="username" maxlength="200" autocomplete="off" spellcheck="false"></label>
+<label id="secret" hidden><span id="password-label">密码</span><input id="password" type="password" maxlength="2048" autocomplete="new-password"></label>
+<label id="alias-field" hidden>账号称呼（可选）<input id="alias" maxlength="40" autocomplete="off" placeholder="如：运营账号" spellcheck="false"></label>
+<label id="code-field" hidden>验证码<input id="code" type="password" maxlength="64" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="输入收到的验证码" aria-describedby="note"></label>
+</div>
+<footer><button id="login-submit" type="submit" disabled>继续登录</button><button type="button" id="change-choice" hidden>更换账号或方式</button><button type="button" id="resend-code" hidden>重新获取</button><button id="skip" type="button" disabled>取消</button></footer>
+<output role="status" aria-live="polite"></output></form></main><script src="/atlas-private/card.js"></script></body></html>

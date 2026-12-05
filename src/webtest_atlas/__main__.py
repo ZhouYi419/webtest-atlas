@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -179,36 +180,42 @@ async def browser_call(function, *args, **kwargs) -> dict:
 async def atlas_start_task(url: str | None = None, site_name: str | None = None, environment: str | None = None,
                            login: bool = False, new_account: bool = False, account_number: int | None = None,
                            previous_run_id: str | None = None,
-                           login_method: Literal["verification_code"] | None = None) -> dict:
-    """登录传 login=true。密码登录省略 login_method，验证码登录传 verification_code。用户明说的环境随目标传入。同一对话重试可只用 previous_run_id 指定原部署。"""
+                           login_method: Literal["password", "verification_code"] | None = None,
+                           account_label: str | None = None, account_ref: str | None = None) -> dict:
+    """登录传 login=true。未指定方式就省略 login_method。用户指定密码或验证码才分别传 password 或 verification_code。account_label 只传真人点名的公开别名。可用 previous_run_id 沿用原部署。"""
     if login_method and not login:
-        return {"status": "blocked", "reason": "验证码登录需要同时指定 login=true。"}
+        return {"status": "blocked", "reason": "指定登录方式时需要同时指定 login=true。"}
     try:
         site_name = checked_site_name(site_name) if site_name else None
         environment = environment_label(environment)
     except ValueError as exc:
         return {"status": "blocked", "reason": str(exc)}
     return await browser_call(browser_tasks.start_task, url, site_name, environment, login, new_account, account_number,
-                              previous_run_id=previous_run_id, login_method=login_method)
+                              previous_run_id=previous_run_id, login_method=login_method,
+                              account_label=account_label, account_ref=account_ref)
 
 
 @mcp.tool()
 async def atlas_browser_step(run_id: str, action: str, ref: str | None = None, value: str | None = None,
                              tab: int | None = None, username_ref: str | None = None,
-                             password_ref: str | None = None, environment: str | None = None) -> dict:
-    """操作原浏览器并返回新观察。credentials 指定所见登录字段引用。confirm_login 以 value 引用受保护页面原文。"""
+                             password_ref: str | None = None, environment: str | None = None,
+                             method_refs: dict[Literal["password", "verification_code"], str] | None = None,
+                             code_refs: list[str] | None = None) -> dict:
+    """普通数值滑块用 set_slider，ref 取当前控件，value 为目标数值字符串。业务图片按 image_choices 的图注用 click。wait_for_user 可用 ref 或 value 指出现场验证提示。loading 用 observe；needs_human_verification 时告知用户在原窗口验证并继续 observe。waiting_for_render 按用户回复 continue_render 或 cancel_render。choose_login 匹配身份，credentials 指明账号字段。发码后自动弹本机卡，站点自动发码或更正错码用 request_code。confirm_login 引用受保护页面原文。"""
     try:
         environment = environment_label(environment)
     except ValueError as exc:
         return {"status": "blocked", "reason": str(exc)}
-    return await browser_call(browser_tasks.step_task, run_id, action, ref, value, tab, username_ref, password_ref, environment)
+    return await browser_call(browser_tasks.step_task, run_id, action, ref, value, tab, username_ref, password_ref,
+                              environment, method_refs=method_refs, code_refs=code_refs)
 
 
 @mcp.tool()
 async def atlas_finish_task(run_id: str, outcome: str, evidence: str | list[str], method: str | None = None,
-                            auth_evidence: str | None = None) -> dict:
-    """以最近页面原文结束。outcome 为 found/empty/denied/invalid_credentials/mismatch/authenticated/blocked。证据可用字符串数组。成功查询请提供通用方法。"""
-    record = await browser_call(browser_tasks.finish_task, run_id, outcome, evidence, method, auth_evidence)
+                            auth_evidence: str | list[str] | None = None, auth_unconfirmed: str | None = None) -> dict:
+    """以最近页面原文结束。outcome 为 found/empty/denied/invalid_credentials/mismatch/authenticated/blocked。本次登录后查询还须给受保护页原文 auth_evidence 或先 confirm_login。确实无法核实登录时提供 auth_unconfirmed 原因。"""
+    record = await browser_call(browser_tasks.finish_task, run_id, outcome, evidence, method, auth_evidence,
+                                auth_unconfirmed=auth_unconfirmed)
     # 结束时只返回本次结论；历史详情由 get_run 按需查询，避免再次发送整段操作过程。
     return {key: value for key, value in record.items() if key != "steps"}
 
@@ -262,4 +269,11 @@ def get_run(run_id: str) -> dict:
 
 
 if __name__ == "__main__":
+    # 私密点名可早于第一次工具调用；由匹配版本的主宿主准备库，卡片进程只连接现有结构。
+    try:
+        open_store()
+    except RunStoreVersionError as exc:
+        print(str(exc), file=sys.stderr)
+    except (OSError, sqlite3.Error):
+        print("Atlas 运行库未能初始化，工具调用时将重新核对本机存储。", file=sys.stderr)
     mcp.run(transport="stdio")
