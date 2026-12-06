@@ -22,3 +22,44 @@
   z-index: 1; border: 0; color: var(--dsw-alias-label-on-color); background: var(--dsw-alias-button-info-fill);
   font-size: 22px; font-weight: 600; line-height: 1;
 }
+
+/* 私密点名和卡片里的次操作用相同的链接式入口。 */
+[data-atlas-private-command] {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 32px;
+  margin-inline-start: 4px; padding: 3px 8px; border: 0; border-radius: 8px;
+  background: transparent; color: light-dark(#294a9b, #c7d4ff);
+  font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap;
+}
+[data-atlas-private-command]::before {
+  content: ''; width: 10px; height: 7px; margin-top: 4px; border: 1px solid;
+  border-radius: 2px; box-shadow: 0 -3px 0 -1px currentColor;
+}
+[data-atlas-private-command]:hover { background: light-dark(#edf2ff, #283653); }
+[data-atlas-private-command]:focus-visible { outline: 2px solid light-dark(#5476d7, #a5bcff); outline-offset: 2px; }
+
+/* 候选区独立滚动，首次填写环境时输入和错误仍与底部操作同屏。 */
+[data-atlas-question-seat] {
+  box-sizing: border-box;
+  width: min(100%, var(--dsh-composer-card-max-width, 712px));
+  margin-inline: auto;
+  padding: 0 8px 8px;
+}
+.atlas-card.atlas-question {
+  & .card-body { display: flex; flex-direction: column; max-height: min(52dvh, 420px); }
+  & .question-options {
+    min-height: 44px; overflow-y: auto; overscroll-behavior: contain;
+    border: 1px solid var(--card-line); border-radius: 10px;
+  }
+  & .choices { gap: 0; }
+  & :is(.field, .alert) { flex: none; }
+  & .option { border: 1px solid transparent; border-radius: 0; }
+  & .option + .option { border-top-color: var(--card-line); }
+  & .option:first-of-type { border-radius: 9px 9px 0 0; }
+  & .option:last-of-type { border-radius: 0 0 9px 9px; }
+  & .option:has(:checked) { border-color: var(--card-accent-border); }
+  & .option:has(input:focus-visible) { outline-offset: -2px; }
+  & .question-close {
+    flex: none; width: 34px; min-height: 34px; margin-inline-start: auto;
+    padding: 0; font-size: 21px; line-height: 1;
+  }
+}

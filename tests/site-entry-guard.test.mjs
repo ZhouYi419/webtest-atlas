@@ -179,7 +179,7 @@ const ask = 'ask_user_question'
 const named = { site_name: '百度' }
 const update = { ...named, url: 'https://new.example/' }
 const ambiguous = { ...named, status: 'ambiguous', environments: ['生产环境', '测试环境'] }
-const question = { questions: [{ id: 'environment', question: '要更新百度的哪个环境？',
+const question = { questions: [{ id: 'environment', header:'Atlas 环境', question: '要更新百度的哪个环境？',
   options: ambiguous.environments.map(label => ({ label })) }] }
 
 const testScope = {environment:'测试环境'}
@@ -198,7 +198,7 @@ test('“环境的业务对象”被模型填入站名时提供准确重试参�
   assert.equal(dispatch(ask,{questions:[{id:'entry_url'}]},'wrong-question'),error)
   assert.equal(dispatch(start,testScope,'corrected'),undefined)
   result('corrected',{status:'ambiguous_site',targets:knownSites})
-  const card = {questions:[{id:'site',question:'要看哪个站点？',options:knownSites.map(({label}) => ({label}))}]}
+  const card = {questions:[{id:'site',header:'Atlas 站点',question:'要看哪个站点？',options:knownSites.map(({label}) => ({label}))}]}
   assert.equal(dispatch(ask,card,'card'),undefined)
   result('card',{answers:[{id:'site',selected:[knownSites[1].label]}]})
   assert.equal(dispatch(start,{...testScope,deployment_id:knownSites[1].deployment_id},'chosen'),undefined)
@@ -213,7 +213,7 @@ test('“环境的业务对象”被模型填入站名时提供准确重试参�
 })
 
 test('空白会话按环境选站，只接受对应原生卡回执或真人紧邻回复；当前站可跨环境', () => {
-  const siteQuestion = {questions:[{id:'site',question:'要看哪个站点？',options:knownSites.map(({label}) => ({label}))}]}
+  const siteQuestion = {questions:[{id:'site',header:'Atlas 站点',question:'要看哪个站点？',options:knownSites.map(({label}) => ({label}))}]}
   for (const typed of [true,false]) {
     const {event,dispatch,result} = host()
     event('看看测试环境')
@@ -551,7 +551,7 @@ test('仅承接已登记在本会话的运行，重开页面与卡片回执可�
 test('登录和按需补环境都用原生单选卡，并继续相同运行中的字段', () => {
   const {event,dispatch,result} = host(() => true)
   const args = {url:site,login:true}
-  const choice = {questions:[{id:'environment',question:'属于哪个环境？',options:[{label:'测试环境'},{label:'生产环境'}]}]}
+  const choice = {questions:[{id:'environment',header:'Atlas 首次环境',question:'属于哪个环境？',options:[{label:'测试环境'},{label:'生产环境'}]}]}
   event(site + ' 登录下')
   assert.equal(dispatch(start,args,'start'),undefined)
   result('start',{status:'needs_environment',url:site,environments:['测试环境','生产环境']})
@@ -676,6 +676,7 @@ test('环境卡片只接受实际候选标签，真人选中后仅重试原操�
   result('resolve', ambiguous)
   assert.ok(dispatch(updateSite, { ...update, environment: '测试环境' }))
   assert.ok(dispatch(ask, { questions: [{ ...question.questions[0], options: [{ label: '开发环境' }] }] }, 'wrong'))
+  assert.match(dispatch(ask, { questions: [{ ...question.questions[0], header: 'Atlas 首次环境' }] }, 'wrong-header'), /Atlas 环境/u)
   assert.equal(dispatch(ask, question, 'choose'), undefined)
   assert.ok(dispatch(ask, question, 'second'))
   result('fake', { answers: [{ id: 'environment', selected: ['生产环境'] }] })
@@ -687,6 +688,20 @@ test('环境卡片只接受实际候选标签，真人选中后仅重试原操�
   assert.ok(dispatch(updateSite, { ...update, url: 'other.example', environment: '测试环境' }))
   assert.equal(dispatch(updateSite, { ...update, environment: '测试环境' }, 'retry'), undefined)
   assert.ok(dispatch(updateSite, { ...update, environment: '测试环境' }))
+})
+
+test('仅首次缺环境的真实待办能展示并提交自定义环境', () => {
+  const {event,dispatch,result} = host()
+  const args = {url:site,login:true}
+  event(site + ' 登录下')
+  assert.equal(dispatch(start,args,'start'),undefined)
+  const environments = ['生产环境','测试环境']
+  result('start',{status:'needs_environment',url:site,environments})
+  assert.match(dispatch(ask,question,'wrong'),/Atlas 首次环境/u)
+  const first = {questions:[{...question.questions[0],header:'Atlas 首次环境'}]}
+  assert.equal(dispatch(ask,first,'first'),undefined)
+  result('first',{answers:[{id:'environment',selected:[],custom:'预发集成环境'}]})
+  assert.equal(dispatch(start,{...args,environment:'预发集成环境'},'resume'),undefined)
 })
 
 test('跳过选择不改址，其他会话及穿过无关消息的旧选择不能授权；紧邻的文字回答可恢复原任务', () => {

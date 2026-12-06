@@ -1,0 +1,155 @@
+/* 两种私有 iframe 使用相同的外边距，宿主的公开追问卡只继承卡片内的样式。 */
+body.atlas-frame {
+  margin: 0;
+  padding: 4px 8px;
+  background: transparent;
+}
+
+html:has(> .atlas-frame) { scroll-padding-block: 7px; }
+.atlas-frame > .atlas-card { max-width: 746px; margin: auto; }
+
+.atlas-card {
+  --card-ink: light-dark(#172335, #edf1fa);
+  --card-muted: light-dark(#596679, #b2becf);
+  --card-subtle: light-dark(#6a7587, #abb6c9);
+  --card-surface: light-dark(#fff, #202632);
+  --card-well: light-dark(#f6f8fa, #252d3b);
+  --card-header: light-dark(#f9fbfe, #232a39);
+  --card-line: light-dark(#e0e5ed, #343e50);
+  --card-line-strong: light-dark(#cfd8e4, #4b5870);
+  --card-accent: light-dark(#3156b7, #aec2ff);
+  --card-accent-hover: light-dark(#284aa1, #c8d5ff);
+  --card-accent-ink: light-dark(#294a9b, #c7d4ff);
+  --card-accent-on: light-dark(#fff, #182a59);
+  --card-accent-wash: light-dark(#edf2ff, #283653);
+  --card-accent-border: light-dark(#bacaf6, #5f74b0);
+  --card-focus: light-dark(#5476d7, #a5bcff);
+  --card-disabled: light-dark(#e6ebf3, #303949);
+  --card-disabled-ink: light-dark(#596779, #a3afc4);
+  --card-warning: light-dark(#855413, #f4c77c);
+  --card-warning-bg: light-dark(#fff7e8, #382e25);
+  --card-error: light-dark(#a73442, #ffadb6);
+  --card-error-bg: light-dark(#fdf0f2, #3a282f);
+  --card-shadow: 0 1px 2px light-dark(#1b2d4610, #070a104d), 0 8px 24px light-dark(#1b2d4609, #070a1033);
+  --card-padding: 22px;
+  --card-mono: 'Cascadia Mono', Consolas, ui-monospace, monospace;
+
+  box-sizing: border-box;
+  min-width: 0;
+  overflow: clip;
+  color: var(--card-ink);
+  background: var(--card-surface);
+  border: 1px solid var(--card-line-strong);
+  border-radius: 17px;
+  box-shadow: var(--card-shadow);
+  font: 14px/1.55 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', system-ui, sans-serif;
+
+  & *, & *::before, & *::after { box-sizing: border-box; }
+  & [hidden] { display: none !important; }
+  & :is(h2, p) { margin: 0; }
+  & :is(button, input, select, textarea) { color: inherit; font: inherit; }
+  & :is(button, input, select, textarea):focus-visible { outline: 2px solid var(--card-focus); outline-offset: 2px; }
+  & button { cursor: pointer; }
+  & button:disabled { cursor: default; }
+
+  & .card-head { display: flex; align-items: flex-start; gap: 12px; padding: 17px var(--card-padding) 15px; border-bottom: 1px solid var(--card-line); background: var(--card-header); }
+  & .card-emblem { position: relative; flex: none; width: 39px; height: 39px; color: var(--card-accent-ink); background: var(--card-accent-wash); border-radius: 11px; }
+  & .card-heading { min-width: 0; }
+  & .card-heading h2 { font-size: 19px; font-weight: 660; line-height: 1.34; overflow-wrap: anywhere; }
+  & .card-context { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; margin-top: 5px; color: var(--card-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+  & .card-context:empty { display: none; }
+  & .environment { padding: 1px 6px; border-radius: 4px; color: var(--card-muted); background: var(--card-well); font-weight: 600; }
+  & .host { font: 12px/1.5 var(--card-mono); overflow-wrap: anywhere; }
+  & .card-body { display: grid; gap: 12px; min-width: 0; padding: 14px var(--card-padding) 16px; }
+  & fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+  & .sr-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+  & .choices { display: grid; gap: 6px; min-width: 0; }
+  & .method-choices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  & .option { display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 43px; padding: 7px 12px; border: 1px solid var(--card-line); border-radius: 8px; background: var(--card-surface); cursor: pointer; transition: background-color .14s ease, border-color .14s ease; }
+  & .option:hover { border-color: var(--card-line-strong); background: var(--card-well); }
+  & .option:has(:checked), & .option[aria-pressed='true'] { border-color: var(--card-accent-border); background: var(--card-accent-wash); }
+  & .option:has(input:focus-visible) { outline: 2px solid var(--card-focus); outline-offset: 2px; }
+  & .option:has(:disabled) { opacity: .66; cursor: default; }
+  & .option input[type='radio'] { appearance: none; display: grid; place-items: center; order: 2; flex: none; width: 16px; height: 16px; margin: 0 0 0 auto; border: 1px solid var(--card-subtle); border-radius: 50%; background: var(--card-surface); }
+  & .option input[type='radio']:focus-visible { outline: 0; }
+  & .option input[type='radio']:checked { border-color: var(--card-accent); }
+  & .option input[type='radio']:checked::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--card-accent); }
+  & .option-icon { position: relative; display: inline-block; flex: none; width: 16px; height: 16px; color: var(--card-muted); }
+  & .option-copy { min-width: 0; display: grid; gap: 2px; line-height: 1.4; overflow-wrap: anywhere; }
+  & .option-copy strong { font-weight: 640; }
+  & .option-copy small { color: var(--card-muted); font-size: 12px; }
+
+  & .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 13px; min-width: 0; }
+  & .field { display: grid; gap: 5px; align-content: start; min-width: 0; font-size: 13px; font-weight: 610; }
+  & .field :is(input, select, textarea) { display: block; width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid var(--card-line-strong); border-radius: 8px; color: var(--card-ink); background: var(--card-surface); font-size: 14px; font-weight: 450; }
+  & .field textarea { min-height: 65px; resize: vertical; }
+  & .field :is(input, textarea)::placeholder { color: var(--card-subtle); }
+  & .field [aria-invalid='true'] { border-color: var(--card-error); }
+  & .field :is(input, textarea, select):disabled { background: var(--card-well); }
+  & .card-body .field-grid:not(:has(.field:not([hidden]))) { display: none; }
+  & #code { max-width: 300px; font-family: var(--card-mono); letter-spacing: .12em; }
+  & #code::placeholder { font-family: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif; letter-spacing: normal; }
+
+  & .alert { display: flex; align-items: flex-start; gap: 7px; padding: 8px 10px; color: var(--card-accent-ink); background: var(--card-accent-wash); border-radius: 7px; font-size: 13px; line-height: 1.52; overflow-wrap: anywhere; }
+  & .alert:empty { display: none; }
+  & .alert[data-tone='warning'] { background: var(--card-warning-bg); color: var(--card-warning); }
+  & .alert[data-tone='error'] { background: var(--card-error-bg); color: var(--card-error); }
+  & .alert:is([data-tone='warning'], [data-tone='error'])::before { content: '!'; display: grid; place-items: center; flex: none; width: 13px; height: 13px; margin-top: 3px; border: 1px solid; border-radius: 50%; font-size: 9px; font-weight: 700; line-height: 1; }
+  & .secret-note { color: var(--card-muted); font-size: 12px; overflow-wrap: anywhere; }
+  & .reuse-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; padding: 10px 12px; color: var(--card-muted); background: var(--card-well); border: 1px solid var(--card-line); border-radius: 8px; overflow-wrap: anywhere; }
+  & .reuse-summary strong { font-weight: 650; color: var(--card-ink); }
+  & .reuse-summary small { display: block; margin-top: 2px; font-size: 12px; }
+  & .reuse-status { margin-inline-start: auto; color: var(--card-muted); font-size: 12px; }
+
+  & .card-footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px 12px; min-height: 58px; padding: 9px var(--card-padding); border-top: 1px solid var(--card-line); background: var(--card-well); }
+  & .footer-note { margin-inline-end: auto; min-width: 0; color: var(--card-muted); font-size: 12px; overflow-wrap: anywhere; }
+  & .footer-note:empty { display: none; }
+  & .card-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 7px; margin-inline-start: auto; }
+  & :is(.primary, .quiet, .link-button) { min-height: 39px; padding: 6px 12px; border: 0; border-radius: 8px; background: transparent; font-size: 13px; font-weight: 630; line-height: 1.35; }
+  & .primary { min-width: 96px; padding-inline: 15px; color: var(--card-accent-on); background: var(--card-accent); }
+  & .primary:hover:enabled { background: var(--card-accent-hover); }
+  & .primary:disabled { color: var(--card-disabled-ink); background: var(--card-disabled); }
+  & .quiet { color: var(--card-muted); }
+  & .link-button { padding-inline: 7px; color: var(--card-accent-ink); }
+  & :is(.quiet, .link-button):hover:enabled { color: var(--card-accent-ink); background: var(--card-accent-wash); }
+  & :is(.quiet, .link-button):disabled { opacity: .58; }
+
+  /* 卡头和选项共用几何图标，颜色随对应文字与主题变化。 */
+  & :is(.card-emblem, .option-icon)::before, & :is(.card-emblem, .option-icon)::after { content: ''; position: absolute; }
+  & [data-icon='site']::before { width: 17px; height: 13px; inset: 50% auto auto 50%; transform: translate(-50%, -50%); border: 1.5px solid; border-radius: 3px; }
+  & [data-icon='site']::after { width: 15px; height: 1.5px; inset: calc(50% - 2px) auto auto 50%; transform: translateX(-50%); background: currentColor; }
+  & [data-icon='environment']::before { width: 13px; height: 13px; inset: 50% auto auto 50%; transform: translate(-50%, -50%) rotate(45deg); border: 1.5px solid; border-radius: 3px; }
+  & [data-icon='environment']::after { width: 4px; height: 4px; inset: 50% auto auto 50%; transform: translate(-50%, -50%); border-radius: 50%; background: currentColor; }
+  & :is([data-icon='lock'], [data-icon='command'])::before { width: 13px; height: 10px; inset: calc(50% + 2px) auto auto 50%; transform: translate(-50%, -50%); border: 1.5px solid; border-radius: 2.5px; }
+  & :is([data-icon='lock'], [data-icon='command'])::after { width: 7px; height: 5px; inset: calc(50% - 7px) auto auto 50%; transform: translateX(-50%); border: 1.5px solid; border-bottom: 0; border-radius: 4px 4px 0 0; }
+  & [data-icon='otp']::before { width: 16px; height: 13px; inset: 50% auto auto 50%; transform: translate(-50%, -50%); border: 1.5px solid; border-radius: 3px; }
+  & [data-icon='otp']::after { width: 2px; height: 2px; inset: 50% auto auto 50%; transform: translate(-50%, -50%); border-radius: 50%; background: currentColor; box-shadow: -4px 0 currentColor, 4px 0 currentColor; }
+  & [data-icon='mail']::before { width: 15px; height: 11px; inset: 50% auto auto 50%; transform: translate(-50%, -50%); border: 1.5px solid; border-radius: 2px; }
+  & [data-icon='mail']::after { width: 7px; height: 7px; inset: 25% auto auto 50%; transform: translateX(-50%) rotate(45deg); border-right: 1.5px solid; border-bottom: 1.5px solid; }
+  & [data-icon='user']::before { width: 7px; height: 7px; inset: calc(50% - 8px) auto auto 50%; transform: translateX(-50%); border: 1.5px solid; border-radius: 50%; }
+  & [data-icon='user']::after { width: 13px; height: 6px; inset: calc(50% + 1px) auto auto 50%; transform: translateX(-50%); border: 1.5px solid; border-radius: 6px 6px 2px 2px; }
+  & [data-icon='key']::before { width: 7px; height: 7px; inset: 3px auto auto 1px; border: 1.5px solid; border-radius: 50%; }
+  & [data-icon='key']::after { width: 8px; height: 4px; inset: 7px auto auto 7px; transform: rotate(26deg); transform-origin: left top; border-top: 1.5px solid; border-right: 1.5px solid; }
+
+  @media (max-width: 440px) {
+    --card-padding: 13px;
+    & .card-head { gap: 9px; padding-block: 12px 11px; }
+    & .card-emblem { width: 33px; height: 33px; border-radius: 9px; }
+    & .card-heading h2 { font-size: 17px; }
+    & .card-context { column-gap: 6px; margin-top: 3px; }
+    & .card-body { gap: 9px; padding-block: 11px 12px; }
+    & .option { gap: 7px; padding-inline: 8px; }
+    & .option-icon { display: none; }
+    & .field-grid { grid-template-columns: minmax(0, 1fr); }
+    & .field :is(input, select, textarea) { font-size: 16px; }
+    & .card-footer { flex-wrap: wrap; gap: 4px 6px; min-height: 54px; padding-block: 6px; }
+    & .card-actions { gap: 3px; }
+    & :is(.quiet, .link-button) { padding-inline: 8px; }
+    & .primary { min-width: 84px; padding-inline: 11px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    & .option { transition: none; }
+  }
+}

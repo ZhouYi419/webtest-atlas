@@ -1,14 +1,37 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>私密点名</title>
-<style>
-:root{color-scheme:light dark;font:14px/1.5 system-ui,"Microsoft YaHei UI",sans-serif}*{box-sizing:border-box}body{margin:0;padding:4px 8px}main{max-width:746px;margin:auto;padding:13px 15px;border:1px solid GrayText;border-radius:12px;background:Canvas;color:CanvasText}
-label{display:block;font-weight:600}textarea{display:block;resize:vertical;min-height:44px;width:100%;margin:7px 0;padding:6px 9px;border:1px solid GrayText;border-radius:6px;color:FieldText;background:Field;font:inherit}
-p,output{margin:4px 0;font-size:12px;line-height:1.45}p{color:GrayText}footer{display:flex;gap:7px;align-items:center;margin-top:8px}button{padding:5px 12px;border:1px solid GrayText;border-radius:7px;font:inherit;background:Canvas;color:CanvasText;cursor:pointer}button[type=submit]{background:#315bd6;border-color:#315bd6;color:white}button:disabled{opacity:.55}button:focus-visible,textarea:focus-visible{outline:2px solid #6a86e1;outline-offset:2px}
-</style></head>
-<body><main><form autocomplete="off">
-<label for="instruction">私密点名</label>
-<textarea id="instruction" rows="2" placeholder="用 ops@example.test 的密码登录小鹿" autocomplete="off" spellcheck="false" required maxlength="2000"></textarea>
-<p>可填写手机号或邮箱；实际密码和验证码无需写入指令。</p>
-<footer><button id="send-private" type="submit">发送登录指令</button><button type="button" id="cancel-private">取消</button></footer>
-<output role="status" aria-live="polite"></output></form></main><script src="/atlas-private/command.js"></script></body></html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>私密点名</title>
+  <link rel="stylesheet" href="/atlas-private/card.css">
+  <script defer src="/atlas-private/card-theme.js"></script>
+  <script defer src="/atlas-private/command.js"></script>
+</head>
+<body class="atlas-frame">
+  <main class="atlas-card" aria-labelledby="title">
+    <header class="card-head">
+      <span class="card-emblem" data-icon="command" aria-hidden="true"></span>
+      <div class="card-heading"><h2 id="title">私密点名</h2></div>
+    </header>
+    <form autocomplete="off">
+      <div class="card-body">
+        <label class="field" for="instruction">
+          <span>登录指令</span>
+          <textarea id="instruction" rows="2" placeholder="用 ops@example.test 的密码登录示例站" autocomplete="off" spellcheck="false" required maxlength="2000" aria-describedby="command-note command-status"></textarea>
+        </label>
+        <p class="secret-note" id="command-note">填写完整手机号或邮箱。密码和验证码在登录时另行输入。</p>
+        <output class="alert" id="command-status" role="status" aria-live="polite"></output>
+      </div>
+      <footer class="card-footer">
+        <p class="footer-note">对话只接收脱敏指令</p>
+        <div class="card-actions">
+          <button class="quiet" type="button" id="cancel-private">取消</button>
+          <button class="primary" id="send-private" type="submit" disabled>发送登录指令</button>
+        </div>
+      </footer>
+    </form>
+  </main>
+</body>
+</html>

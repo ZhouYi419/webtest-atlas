@@ -391,6 +391,12 @@ function matchesQuestion(pending, questions) {
   return question.options.length === pending.labels.length && pending.labels.every(label => options.has(label))
 }
 
+// 宿主按可信的待选来源确认 header；客户端据此区分选站、已有环境及首次命名环境。
+function questionHeader(pending) {
+  if (pending.questionId === 'site') return 'Atlas 站点'
+  return pending.allowCustom ? 'Atlas 首次环境' : 'Atlas 环境'
+}
+
 // 真人可在紧接着的消息里直接回复唯一候选环境；普通新任务不会继承待选操作。
 function replyChoice(words, pending) {
   const reply = words.trim().replace(/^(?:我选(?:择)?|选(?:择)?|用|就用)\s*/u, '').replace(/[。！!]$/u, '').trim()
@@ -619,10 +625,12 @@ export function apply(ctx, {checkBinding = browserBinding, lookupTarget = lastBr
       return configuredLoginAllowed(grant.words) && !grant.target.urls.size ? undefined : deniedLogin
     }
     const pending = state.pending
-    const chooseMessage = pending?.questionId === 'site' ? chooseSite : choose
+    const chooseMessage = pending ? `${pending.questionId === 'site' ? chooseSite : choose} header 必须为“${questionHeader(pending)}”。` : choose
     if (name === ask) {
       if (!pending) return grant.targetCorrection ?? '本次工具没有返回待选环境。请先按用户指定的目标调用 atlas_start_task；如果已经取得运行号，继续原任务。'
-      if (!matchesQuestion(pending, args?.questions)) return chooseMessage + ' 题干只询问目标，选项可仅填 label。'
+      if (!matchesQuestion(pending, args?.questions) || args.questions[0].header !== questionHeader(pending)) {
+        return chooseMessage + ' 题干只询问目标，选项可仅填 label。'
+      }
       pending.asking = true
       grant.calls.set(execution.callId, { name, pending })
       return

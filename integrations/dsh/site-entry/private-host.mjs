@@ -7,8 +7,10 @@ import { parseAccountCommand, prepareComposerText } from './account-command.mjs'
 const base = '/atlas-private'
 const publicFiles = new Map([['/card', ['card.html', 'text/html']], ['/card.js', ['card.js', 'text/javascript']],
   ['/command',['command.html','text/html']], ['/command.js',['command.js','text/javascript']],
+  ['/card.css',['card.css','text/css']], ['/card-theme.js',['card-theme.js','text/javascript']],
   ['/account-command.mjs',['account-command.mjs','text/javascript']]])
 const composerStyle = readFileSync(new URL('composer.css',import.meta.url),'utf8')
+const cardStyle = readFileSync(new URL('card.css',import.meta.url),'utf8')
 
 // 宿主的工具守卫同步通过私有管道核对会话，结果不进入模型上下文。
 function browserReply(action, session, run, account_ref) {
@@ -77,8 +79,10 @@ async function body(req) {
 // 会话卡只接受守卫核实过的站点任务；当前卡结束后再从运行库找同一会话的其他等待项。
 export function privateCards(ctx, input = localInput) {
   const active = new Map()
-  // 与宿主就绪守卫同时注册。样式写入首页的 head；即使客户端组件加载失败，原生历史编辑器也不能接收键入或粘贴。
-  ctx.inject(['tools'], scope => { scope.on('webserver/index-inject', rows => rows.push({kind:'style',text:composerStyle})) })
+  // 首页同时装载追问卡样式及编辑区守卫；客户端组件失载时仍挡住会记录草稿的编辑器。
+  ctx.inject(['tools'], scope => {
+    scope.on('webserver/index-inject', rows => rows.push({kind:'style',text:composerStyle},{kind:'style',text:cardStyle}))
+  })
   // 保存同一次本机查询的承诺；晚到的旧请求不能清除随后新绑定的任务。
   const runFor = session => {
     if (!active.has(session)) {
@@ -107,7 +111,7 @@ export function privateCards(ctx, input = localInput) {
         if (req.method === 'GET' && publicFiles.has(path)) {
           const [file, type] = publicFiles.get(path)
           const data = await readFile(new URL(file, import.meta.url))
-          res.setHeader('content-security-policy', "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'")
+          res.setHeader('content-security-policy', "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'")
           res.setHeader('referrer-policy', 'no-referrer')
           res.writeHead(200, {'content-type':type+'; charset=utf-8'}).end(data)
           return

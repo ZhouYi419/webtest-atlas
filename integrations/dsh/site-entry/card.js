@@ -1,11 +1,13 @@
 // 本机隔离文档不向父页面发送身份数据。仅回传原运行编号与卡片高度。
 const params = new URLSearchParams(location.hash.slice(1))
 const session = params.get('session'), run = params.get('run')
+// 取出卡内控件，字段始终留在本机文档。
 const field = id => document.getElementById(id)
 const form = document.querySelector('form'), select = field('account'), output = document.querySelector('output')
-const methodButtons = [...document.querySelectorAll('[data-method]')]
+const methodOptions = [...document.querySelectorAll('[data-method]')]
 const names = {password:'密码登录',verification_code:'验证码登录'}
 let card, method, quick = false, sending = false
+// 把实际卡片高度回传给当前会话，内容展开时无需固定空白区。
 new ResizeObserver(() => {
   const height = Math.ceil(document.querySelector('main').getBoundingClientRect().height) + 8
   parent.postMessage({type:'atlas-detail-size',run,height},location.origin)
@@ -22,6 +24,29 @@ async function request(action, fields = {}) {
 // 账号称呼可直接点名，实际登录标识只在本机卡内显示。
 function accountText(item) {
   return item.alias ? item.alias + ' · ' + item.label : '账号 ' + item.number + ' · ' + item.label
+}
+
+// 当前登录地址、环境及验证码所属身份仅显示在本机卡内。
+function showTarget(values) {
+  for (const [name,value] of Object.entries(values)) {
+    const element = field('target-' + name)
+    element.textContent = value || ''
+    element.hidden = !value
+  }
+  field('target').hidden = !Object.values(values).some(Boolean)
+}
+
+// 字段旁说明显示站点实际返回的错误或需要用户确认的原因。
+function showNote(text, tone = 'info') {
+  const note = field('note')
+  note.dataset.tone = tone
+  note.textContent = text
+}
+
+// 请求失败、正在处理和本机回执在同一处显示，并由读屏软件播报。
+function showStatus(text, tone = 'info') {
+  output.dataset.tone = tone
+  output.textContent = text
 }
 
 // 从卡片给出的候选构造选择框；已点名的身份固定，同名消歧仅展示匹配结果。
@@ -41,14 +66,20 @@ function loadAccounts() {
 function render() {
   if (card.purpose === 'verification_code') {
     const expired = card.code_error === 'expired'
+    const invalid = card.code_error === 'invalid'
+    const resend = field('resend-code'), cancel = field('skip')
     field('code-field').hidden = expired
     field('code').required = !expired
-    field('code').setAttribute('aria-invalid',String(card.code_error === 'invalid'))
-    field('note').textContent = expired ? '站点提示验证码已过期。' : card.code_error === 'invalid' ? '站点提示验证码不正确，请重新输入。' : ''
+    field('code').setAttribute('aria-invalid',String(invalid))
+    showNote(expired ? '站点提示验证码已过期。' : invalid ? '站点提示验证码不正确，请重新输入。' : '', 'error')
     field('login-submit').hidden = expired
     field('login-submit').disabled = sending || expired || !field('code').value.trim()
     field('login-submit').textContent = '提交并登录'
-    field('resend-code').hidden = !card.can_resend
+    resend.hidden = !card.can_resend
+    resend.className = expired ? 'primary' : 'link-button'
+    // 过期时重发成为主操作，键盘顺序与按钮的显示位置一致。
+    if (expired && resend.previousElementSibling !== cancel) cancel.after(resend)
+    if (!expired && resend.nextElementSibling !== cancel) cancel.before(resend)
     return
   }
   const selected = card.accounts.find(item => item.id === select.value)
@@ -56,9 +87,9 @@ function render() {
   const chooseMethod = !quick && !card.fixed_method && card.methods.length > 1
   const chooseAccount = !quick && !card.selected && !card.new_account && card.accounts.length > 0
   field('methods').hidden = !chooseMethod
-  for (const button of methodButtons) {
-    button.hidden = !card.methods.includes(button.dataset.method)
-    button.setAttribute('aria-pressed',String(method === button.dataset.method))
+  for (const option of methodOptions) {
+    option.closest('label').hidden = !card.methods.includes(option.dataset.method)
+    option.checked = method === option.dataset.method
   }
   field('choices').hidden = !chooseAccount
   const showSummary = quick || card.selected || (!chooseMethod && method)
@@ -69,7 +100,9 @@ function render() {
     showIdentity && (selected.alias || '账号 ' + selected.number),
     (!chooseMethod || quick) && names[method],
   ].filter(Boolean).join(' · ')
-  summary.querySelector('span').textContent = [quick && '上次登录成功',showIdentity && selected.label].filter(Boolean).join(' · ')
+  summary.querySelector('small').textContent = showIdentity ? selected.label : ''
+  summary.querySelector('.option-icon').hidden = !showIdentity
+  summary.querySelector('.reuse-status').hidden = !quick
   const askName = !quick && Boolean(method || card.identifier_step) && fresh
   const askPassword = !quick && method === 'password' && (fresh || (selected && (card.need_password || !selected.has_password)))
   field('name').hidden = !askName
@@ -79,10 +112,11 @@ function render() {
   field('password').required = Boolean(askPassword)
   field('name-label').textContent = method === 'verification_code' ? '手机号或邮箱' : '账号'
   field('password-label').textContent = card.retry_password ? '重新输入密码' : '密码'
+  field('password').setAttribute('aria-invalid',String(Boolean(card.retry_password)))
   const note = card.retry_password ? '站点拒绝了上次的密码，请为当前账号重新填写。'
     : card.confirm_origin ? '登录页面已切换，请确认允许在上方地址使用所选身份。'
     : card.unavailable_method ? '当前页面没有显示' + (names[card.unavailable_method] || '指定方式') + '，可改用下列方式。' : ''
-  field('note').textContent = note
+  showNote(note,card.retry_password ? 'error' : card.confirm_origin ? 'warning' : 'info')
   field('change-choice').hidden = !quick
   field('login-submit').textContent = quick ? '沿用并登录' : card.unavailable_method && method ? '改用' + names[method]
     : card.confirm_origin ? '确认此登录页面' : card.identifier_step ? '继续'
@@ -93,18 +127,24 @@ function render() {
 // 获取本机待办的当前版本；卡片显示的目标来自该运行实际观察到的登录页面。
 async function load() {
   card = await request('card')
-  if (card.status !== 'input') {
-    output.textContent = '此任务已更新。可在对话按运行 ID 查看结果。'
-    return
-  }
-  // 同一运行可以从账号卡切到验证码卡。换卡时清空上一张的所有私有输入及必填状态。
+  // 同一运行可以从账号卡切到验证码卡，换卡时清空上一张的私有输入与状态。
   form.reset()
   for (const id of ['username','password','code']) field(id).required = false
   for (const id of ['methods','choices','summary','name','secret','alias-field','code-field','change-choice','resend-code']) field(id).hidden = true
+  showNote('')
+  if (card.status !== 'input') {
+    field('actions').hidden = true
+    showStatus('此任务已更新。可在对话按运行 ID 查看结果。')
+    return
+  }
+  showStatus('')
+  field('actions').hidden = false
   field('skip').disabled = false
   field('login-submit').hidden = false
+  field('emblem').dataset.icon = card.purpose === 'verification_code' ? 'otp' : 'lock'
   if (card.purpose === 'verification_code') {
-    field('target').textContent = [card.site_name,card.environment,card.url,card.account_label].filter(Boolean).join(' · ')
+    showTarget({site:card.site_name,environment:card.environment,host:card.url,account:card.account_label})
+    field('private-note').textContent = '验证码仅在本机处理'
     field('title').textContent = card.code_error === 'expired' ? '验证码已过期' : '输入登录验证码'
     render()
     const focus = card.code_error === 'expired' ? (card.can_resend ? 'resend-code' : 'skip') : 'code'
@@ -112,7 +152,8 @@ async function load() {
     return
   }
   field('title').textContent = card.site_name ? '登录' + card.site_name : '登录站点'
-  field('target').textContent = card.environment + ' · ' + card.url
+  showTarget({site:'',environment:card.environment,host:card.url,account:''})
+  field('private-note').textContent = '账号与密码仅在本机处理'
   loadAccounts()
   const recommended = card.accounts.find(item => item.id === card.recommended)
   quick = Boolean(!card.selected && !card.explicit_method && !card.new_account && !card.restricted_accounts &&
@@ -121,13 +162,13 @@ async function load() {
   field('username').value = card.requested_username || ''
   field('alias').value = card.requested_label || ''
   field('password').value = ''
-  field('skip').disabled = false
   render()
 }
 
 // 本机卡回执只向父窗口发布运行号；丢失确认时以同一 card_id 再取结果。
 async function submit(action) {
   if (sending || !card?.card_id) return
+  const initialFocus = document.activeElement
   const data = {card_id:card.card_id}
   if (action === 'submit' && card.purpose === 'verification_code') {
     if (card.code_error === 'expired' || !form.reportValidity()) return
@@ -143,46 +184,55 @@ async function submit(action) {
     }
     if (field('password').required) data.password = field('password').value
   }
+  let restoreFocus = false
   sending = true
+  form.setAttribute('aria-busy','true')
   for (const control of form.elements) control.disabled = true
   parent.postMessage({type:'atlas-input-busy',run,busy:true},location.origin)
-  output.textContent = '正在处理…'
+  showStatus(action === 'resend' ? '正在重新获取…' : '正在处理…')
   try {
     const result = await request(action,data)
     if (!result.run_id) {
       if (result.status === 'stale_card') await load()
-      output.textContent = result.reason || '本机接收失败，请重试。'
+      showStatus(result.reason || '本机接收失败，请重试。','error')
+      restoreFocus = result.status !== 'stale_card'
       return
     }
     field('username').value = field('password').value = field('alias').value = field('code').value = ''
     if (result.needs_account_input) {
       await load()
-      output.textContent = result.reason || ''
+      showStatus(result.reason || '')
       return
     }
     card = null
-    output.textContent = result.reason || '已处理'
+    showStatus(result.reason || '已处理')
     parent.postMessage({type:'atlas-detail-complete',run,resumeBrowser:result.resume_browser === true},location.origin)
   } catch {
-    output.textContent = '本机连接中断，请重试。'
+    showStatus('本机连接中断，请重试。','error')
+    restoreFocus = true
   } finally {
     sending = false
+    form.removeAttribute('aria-busy')
     for (const control of form.elements) control.disabled = card?.status !== 'input'
     if (card?.status === 'input') render()
+    // 就地重试保留用户原先使用的字段或按钮焦点。
+    if (restoreFocus && form.contains(initialFocus) && !initialFocus.disabled && !initialFocus.closest('[hidden]')) initialFocus.focus()
     parent.postMessage({type:'atlas-input-busy',run,busy:false},location.origin)
   }
 }
 
 // 更换方式时密码始终清空；当前卡内的账号输入可沿用。
-for (const button of methodButtons) button.onclick = () => {
-  method = button.dataset.method
+for (const option of methodOptions) option.onchange = () => {
+  if (!option.checked) return
+  method = option.dataset.method
   field('password').value = ''
   render()
 }
 field('change-choice').onclick = () => {
   quick = false
   render()
-  const first = form.querySelector('#methods:not([hidden]) button:not([hidden]), #choices:not([hidden]) select')
+  const first = form.querySelector('#methods:not([hidden]) label:not([hidden]) input:checked')
+    ?? form.querySelector('#methods:not([hidden]) label:not([hidden]) input, #choices:not([hidden]) select')
   first?.focus()
 }
 select.onchange = () => {
@@ -193,4 +243,4 @@ form.onsubmit = event => { event.preventDefault(); submit('submit') }
 field('code').oninput = () => render()
 field('resend-code').onclick = () => submit('resend')
 field('skip').onclick = () => submit('skip')
-load().catch(() => { output.textContent = '无法读取本机登录任务，请刷新对话重试。' })
+load().catch(() => { showStatus('无法读取本机登录任务，请刷新对话重试。','error') })
