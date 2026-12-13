@@ -2,11 +2,10 @@ import { spawn, spawnSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { parseAccountCommand, prepareComposerText } from './account-command.mjs'
+import { prepareComposerText } from './account-command.mjs'
 
 const base = '/atlas-private'
 const publicFiles = new Map([['/card', ['card.html', 'text/html']], ['/card.js', ['card.js', 'text/javascript']],
-  ['/command',['command.html','text/html']], ['/command.js',['command.js','text/javascript']],
   ['/card.css',['card.css','text/css']], ['/card-theme.js',['card-theme.js','text/javascript']],
   ['/account-command.mjs',['account-command.mjs','text/javascript']]])
 const composerStyle = readFileSync(new URL('composer.css',import.meta.url),'utf8')
@@ -121,9 +120,15 @@ export function privateCards(ctx, input = localInput) {
           res.writeHead(403).end()
           return
         }
-        const {session, run, action, instruction, request_id, card_id, method, account, username, alias, password, reuse, code} = await body(req)
+        const {session, run, action, instruction, request_id, card_id, decision, rule_id, method, account, username, alias, password, reuse, code} = await body(req)
         if (typeof session !== 'string' || !/^[\w-]{1,128}$/u.test(session)) {
           res.writeHead(400).end()
+          return
+        }
+        if (action === 'receivers' || action === 'revoke_receiver') {
+          // 只传本地规则标识，接收方和范围由原会话的部署记录决定。
+          const result = await input({action,session,rule_id})
+          res.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify(result))
           return
         }
         if (action === 'composer_ready') {
@@ -131,18 +136,22 @@ export function privateCards(ctx, input = localInput) {
           res.writeHead(result.ready ? 200 : 503, {'content-type':'application/json'}).end(JSON.stringify({ready:result.ready === true}))
           return
         }
-        if (action === 'private_command' || action === 'compose') {
-          const parsed = action === 'compose' ? prepareComposerText(instruction) : parseAccountCommand(instruction)
-          let reply = {reason:'请按“用手机号或邮箱的密码登录站点”填写，可将密码方式换成验证码或省略。'}
-          if (parsed?.reason || parsed?.command) reply = parsed
-          else if (parsed) {
-            const {commandPrefix,...privateFields} = parsed
+        if (action === 'compose') {
+          const parsed = prepareComposerText(instruction)
+          let reply
+          if (parsed.reason || parsed.command) reply = parsed
+          else {
+            const {publicText,...privateFields} = parsed
             const reservation = {action:'reserve_account_ref',session,...privateFields}
+            // 没给网址时，本机只核对原话中已登记的站名。此段文字不随凭据落库。
+            if (parsed.password && !parsed.entry_url) {
+              reservation.scope_text = publicText.replaceAll('〔本机账号〕',' ').replaceAll('〔本机密码〕',' ')
+            }
             if (request_id !== undefined) reservation.request_id = request_id
             const reserved = await input(reservation)
             reply = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu.test(reserved.account_ref)
-              ? {command:commandPrefix + reserved.account_ref}
-              : {reason:'本机未能保存本次身份引用，请重试。'}
+              ? {command:publicText + '\n本机身份引用 ' + reserved.account_ref}
+              : {reason:reserved.status === 'invalid' ? reserved.reason : '本机未能保存本次身份引用，请重试。'}
           }
           res.writeHead(200, {'content-type':'application/json; charset=utf-8'}).end(JSON.stringify(reply))
           return
@@ -161,7 +170,8 @@ export function privateCards(ctx, input = localInput) {
         } else {
           const data = {action,session,run,card_id}
           if (action === 'submit') {
-            if (code !== undefined) data.code = code
+            if (decision !== undefined) data.decision = decision
+            else if (code !== undefined) data.code = code
             else Object.assign(data,{method,account,username,alias,password,reuse})
           }
           result = await input(data)
@@ -176,7 +186,8 @@ export function privateCards(ctx, input = localInput) {
     }})
     scope.on('dispose', remove)
   })
-  return (session, run) => {
+  // 绑定运行库刚签发的当前卡，旧的查询结果不覆盖新卡。
+  const bind = (session, run) => {
     const binding = input({action:'bind', session, run}).then(result => {
       if (result.status === 'bound') return {run,revision:result.card_id}
       if (active.get(session) === binding) active.delete(session)
@@ -187,4 +198,12 @@ export function privateCards(ctx, input = localInput) {
     })
     active.set(session, binding)
   }
+  // 停止或续查由浏览器工具结案，不经过卡片提交接口。只撤下仍指向原运行的缓存。
+  bind.close = async (session, run) => {
+    const slot = active.get(session)
+    if (!slot) return
+    const card = await slot.catch(() => null)
+    if (card?.run === run && active.get(session) === slot) active.delete(session)
+  }
+  return bind
 }

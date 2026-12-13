@@ -335,6 +335,29 @@ def test_explicit_login_waits_for_form_after_visible_heading():
         assert read_landing(origin, login_form=form, login_entry=True)["password_field"]
         assert form["action"] == origin + "/signin"
 
+@pytest.mark.browser
+def test_login_mount_between_form_scan_and_readiness(monkeypatch):
+    """扫描刚结束才挂载的表单必须重新核对，不能把新正文当成旧空壳已完成。"""
+    monkeypatch.setattr(landing, "_LOGIN_RENDER_SECONDS", 0)
+    scan = landing.switch_password_mode
+    mounted = False
+
+    def mount_after_scan(page):
+        """精确控制页面从空壳变成登录页的时点，避免依靠脚本延迟撞上竞争窗口。"""
+        nonlocal mounted
+        switched = scan(page)
+        if not mounted:
+            mounted = True
+            page.evaluate("""document.body.innerHTML =
+                '<form method="post"><label>账号<input name="user"></label><input type="password"><button>登录</button></form>'""")
+        return switched
+
+    monkeypatch.setattr(landing, "switch_password_mode", mount_after_scan)
+    shell = '<title>示例</title><body><script type="application/json" src="/unused"></script></body>'
+    with website({"/login": (200, {}, shell)}) as (origin, _):
+        assert read_landing(origin + "/login", login_entry=True)["password_field"]
+        assert mounted
+
 
 @pytest.mark.browser
 def test_password_mode_in_compressed_es_module_is_used_after_code_mode():

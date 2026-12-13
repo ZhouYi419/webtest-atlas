@@ -3,12 +3,13 @@
 import os
 from uuid import uuid4
 
+from . import auth_receivers
 from .site_config import SiteConfigError, _seal, _unseal
 from .store import _owner_exited, _process_stamp, _utc_now
 
 
 # bind 只复核等待卡的归属；实际写入会话归属的是 bind_browser。
-CARD_READ_ACTIONS = frozenset({"pending", "card", "bind", "owns_browser", "receipt", "last_browser_target"})
+CARD_READ_ACTIONS = frozenset({"receivers", "pending", "card", "bind", "owns_browser", "receipt", "last_browser_target"})
 
 
 LOGIN_METHODS = ("password", "verification_code")
@@ -80,11 +81,16 @@ def identity_for_username(db, deployment, username):
                       (account, deployment, _seal({"name": username}, account + "/name"), deployment)).fetchone()
 
 
-def card_record(db, task):
+def card_record(store, db, task):
     """为已绑定的私有卡列出真实候选、已定选项和上次成功的组合。"""
     run = task["run_id"]
     fields = _unseal(task["private_fields"], run + "/fields")
     site = db.execute("SELECT site_name FROM site_entries WHERE deployment_id=?", (task["deployment_id"],)).fetchone()
+    if fields.get("purpose") == "receiver":
+        # 只比较当前部署、登录来源与用途，不向卡片列出其他历史接收方。
+        changed = auth_receivers.receiver_changed(store.db_path, task["deployment_id"], fields)
+        return {"status": "input", **fields, "site_name": site[0] if site else None,
+                "method": task["selected_method"], "environment": task["environment"], "changed": changed}
     if fields.get("purpose") == "verification_code":
         account = db.execute("SELECT number,alias FROM deployment_accounts WHERE account_id=? AND deployment_id=?",
                              (task["account_id"], task["deployment_id"])).fetchone()
@@ -117,7 +123,8 @@ def card_record(db, task):
             "restricted_accounts": bool(label and len(rows) > 1),
             "requested_label": label if not rows and not is_contact_label(label) else None,
             "requested_username": label if not rows and is_contact_label(label) else None,
-            "need_password": bool(task["need_password"]), "retry_password": bool(task["need_password"]),
+            "edit_identifier": bool(fields.get("edit_identifier")), "identifier_error": bool(fields.get("identifier_error")),
+            "need_password": bool(task["need_password"]), "retry_password": bool(task["need_password"] and not fields.get("identifier_error")),
             "confirm_origin": bool(fields.get("confirm_origin"))}
 
 
@@ -141,7 +148,20 @@ def queue_identity(store, db, task, data):
         raise SiteConfigError("请填写有效的密码。")
     if alias is not None and (not isinstance(alias, str) or not 1 <= len(alias.strip()) <= 80 or account is not None):
         raise SiteConfigError("请为新账号填写有效的显示名称。")
-    if task["account_id"]:
+    correcting = bool(fields.get("edit_identifier") and fields["retry"] and fields["username_ref"] and username is not None)
+    if correcting:
+        if account is not None or alias is not None or not task["account_id"] or task["authenticated"]:
+            raise SiteConfigError("请只在当前卡更正本次未验证的账号。")
+        if method == "password" and not password:
+            raise SiteConfigError("更正账号时请重新确认该账号的密码。")
+        # 另一运行可能已验证原身份。最新版本发生变化时拒绝旧卡。
+        current = db.execute("""SELECT 1 FROM deployment_accounts WHERE account_id=? AND deployment_id=?
+                             AND revision=? AND last_verified IS NULL AND session IS NULL AND credentials IS NULL""",
+                             (task["account_id"], task["deployment_id"], task["revision"])).fetchone()
+        if not current:
+            raise SiteConfigError("原身份已更新，请重新选择身份。")
+        label = None
+    elif task["account_id"]:
         if account != task["account_id"] or username is not None:
             raise SiteConfigError("请沿用当前任务已选择的身份。")
     else:
@@ -165,8 +185,12 @@ def queue_identity(store, db, task, data):
                      (account, task["deployment_id"])).fetchone()
     if not row:
         raise SiteConfigError("此身份不属于当前部署。")
-    identity = saved_identity(row, identifier_only=method != "password" or password is not None)
-    if task["identity"] and row["account_id"] == task["account_id"]:
+    if correcting:
+        # 更正只使用本次手动确认的值，不继承原身份或新身份在其他运行保存的会话和密钥。
+        db.execute("""UPDATE browser_tasks SET requested_label=?,account_number=NULL,restored=0,
+                   used_identity=0,executed_method=NULL WHERE run_id=?""", (_seal({"label": username}, run + "/label"), run))
+    identity = saved_identity(row, identifier_only=correcting or method != "password" or password is not None)
+    if not correcting and task["identity"] and row["account_id"] == task["account_id"]:
         pending = _unseal(task["identity"], run + "/identity")
         if method == "password" and "password" in pending:
             identity["password"] = pending["password"]
@@ -192,11 +216,13 @@ def queue_identity(store, db, task, data):
     return {"run_id": run, "status": "running", "resume_browser": True, "reason": reason}
 
 
-def code_receipt(store, db, run, fields, receipt):
+def input_receipt(store, db, run, fields, receipt):
     """保存本机卡的非敏感回执，唤醒原浏览器；验证码本身只交给浏览器进程。"""
     fields["receipt"] = receipt
     reason = {"filled": "本机验证码已填写，继续原任务。", "resend": "已请求重新获取验证码。",
-              "reobserve": "验证码填写结果待核对，继续观察原页面。"}[receipt]
+              "reobserve": "验证码填写结果待核对，继续观察原页面。",
+              "once": "已允许本次认证请求。", "remember": "已在本机记住此用途的认证接收方。",
+              "review": "已取消原请求，仅重新检查当前页面。"}[receipt]
     db.execute("""UPDATE browser_tasks SET phase='ready',private_fields=?,actor_pid=NULL,actor_stamp=NULL
                   WHERE run_id=?""", (_seal(fields, run + "/fields"), run))
     db.execute("UPDATE runs SET status='running',reason=? WHERE run_id=?", (reason, run))
@@ -204,12 +230,60 @@ def code_receipt(store, db, run, fields, receipt):
     return {"run_id": run, "status": "running", "resume_browser": True, "reason": reason}
 
 
+def verify_receiver_card(store, session, run, card_id):
+    """先核对卡片和浏览器现场，等待浏览器期间不持有运行库写锁。"""
+    from .agent_transport import BrowserTaskError, call_worker
+    with store._transaction(mode="ro") as db:
+        current = db.execute("""SELECT private_fields,handle FROM browser_tasks
+            WHERE run_id=? AND session_id=? AND phase='input'""", (run, session)).fetchone()
+    if not current:
+        return False
+    fields = _unseal(current[0], run + "/fields")
+    if (fields.get("purpose") != "receiver" or fields["card_id"] != card_id
+            or _utc_now() >= fields["deadline_at"]):
+        return False
+    try:
+        return call_worker(_unseal(current[1], run + "/browser"), "receiver_current", fields=fields)
+    except BrowserTaskError:
+        return False
+
+
+def accept_receiver(store, db, task, fields, data, valid):
+    """只受理原卡片选择。接收方、用途、身份来源和部署均由可信端取得。"""
+    if data.get("card_id") != fields["card_id"]:
+        return {"status": "stale_card", "reason": "卡片已更新，请核对最新接收方。"}
+    decision = data.get("decision")
+    if decision not in ("once", "remember", "review") or data["action"] != "submit":
+        raise SiteConfigError("请在本机卡选择本次授权方式。")
+    if decision != "review":
+        if not valid or task["login_origin"] != fields["source"] or _utc_now() >= fields["deadline_at"]:
+            return {"status": "expired", "reason": "页面或请求已失效，未放行。请重新检查页面。"}
+        if decision == "remember":
+            try:
+                auth_receivers.update(store.db_path, task["deployment_id"], task["login_origin"],
+                                      fields["target"], fields["use"])
+            except (ValueError, OSError):
+                return {"status": "save_failed", "reason": "本机无法保存授权。请求尚未发送，可仅允许本次或重试保存。"}
+    return input_receipt(store, db, task["run_id"], fields, decision)
+
+
+
 def private_task(store, data, run):
     """认证后的本机端点绑定会话、提供卡片并领取提交，仅受理当前会话的运行。"""
     action, session = data["action"], data["session"]
     if not isinstance(session, str) or not session:
         raise SiteConfigError("当前对话无效。")
+    valid = (action == "submit" and data.get("decision") in ("once", "remember")
+             and verify_receiver_card(store, session, run, data.get("card_id")))
     with store._transaction(mode="ro" if action in CARD_READ_ACTIONS else "rw") as db:
+        if action in {"receivers", "revoke_receiver"}:
+            revoke_id = data.get("rule_id") if action == "revoke_receiver" else None
+            if action == "revoke_receiver" and (not isinstance(revoke_id, str) or len(revoke_id) != 64):
+                raise SiteConfigError("请选择当前对话的授权。")
+            try:
+                return {"receivers": auth_receivers.session_rules(store.db_path, db, session, revoke_id=revoke_id)}
+            except (OSError, ValueError):
+                raise SiteConfigError("本机授权文件无法读取或更新，请稍后重试。") from None
         if action == "last_browser_target":
             # 仅宿主内部调用。临时入口的密文和摘要均不作为可重开的公开网址返回。
             row = db.execute("""SELECT t.run_id, d.environment, s.site_name, r.kind,
@@ -227,9 +301,13 @@ def private_task(store, data, run):
                     target.update(waiting_for_render=True, run_kind=row["kind"])
             return target
         if action == "pending":
-            row = db.execute("""SELECT run_id,private_fields FROM browser_tasks WHERE session_id=? AND phase='input'
-                              ORDER BY rowid DESC LIMIT 1""", (session,)).fetchone()
-            return {"run": row[0], "card_id": _unseal(row[1], row[0] + "/fields")["card_id"]} if row else None
+            from .browser_tasks import exploration_row, exploration_unavailable
+            rows = db.execute("""SELECT run_id,private_fields FROM browser_tasks WHERE session_id=? AND phase='input'
+                               ORDER BY rowid DESC""", (session,))
+            for row in rows:
+                if not exploration_unavailable(exploration_row(db, row[0])):
+                    return {"run": row[0], "card_id": _unseal(row[1], row[0] + "/fields")["card_id"]}
+            return None
         if action == "bind_browser":
             changed = db.execute("""UPDATE browser_tasks SET session_id=? WHERE run_id=?
                                   AND (session_id IS NULL OR session_id=?)""", (session, run, session))
@@ -243,10 +321,23 @@ def private_task(store, data, run):
         if task["session_id"] != session:
             raise SiteConfigError("此浏览器任务不属于当前对话。")
         if action == "bind":
+            from .browser_tasks import exploration_row, exploration_unavailable
+            if exploration_unavailable(exploration_row(db, run)):
+                return {"status": "closed"}
             return ({"status": "bound", "card_id": _unseal(task["private_fields"], run + "/fields")["card_id"]}
                     if task["phase"] == "input" else {"status": "closed"})
+        if task["phase"] == "input" and action in {"card", "submit", "resend"}:
+            from .browser_tasks import exploration_unavailable, exploration_row
+            budget = exploration_row(db, run)
+            if exploration_unavailable(budget):
+                return {"status": "expired", "reason": "本次探索已停止或已达到上限，未接收输入。可在对话中继续探索，已有发现会保留。"}
+            if action == "card":
+                result = card_record(store, db, task)
+                if budget and budget["deadline_at"]:
+                    result["deadline_at"] = min(result.get("deadline_at", budget["deadline_at"]), budget["deadline_at"])
+                return result
         if action == "card":
-            return card_record(db, task) if task["phase"] == "input" else {"status": "closed"}
+            return {"status": "closed"}
         if action in {"submit", "resend", "receipt"} and task["phase"] not in {"input", "done"}:
             if data.get("card_id") and task["private_fields"]:
                 outstanding = _unseal(task["private_fields"], run + "/fields")
@@ -258,6 +349,10 @@ def private_task(store, data, run):
             return {"run_id": run, "status": "running", "resume_browser": True, "reason": "私有输入已受理。"}
         if action in {"submit", "resend"} and task["phase"] == "input":
             fields = _unseal(task["private_fields"], run + "/fields")
+            if fields.get("purpose") == "receiver":
+                return accept_receiver(store, db, task, fields, data, valid)
+            if data.get("decision") is not None:
+                return {"status": "stale_card", "reason": "原确认卡已经失效。"}
             if fields.get("purpose") != "verification_code":
                 if action == "resend" or "code" in data:
                     raise SiteConfigError("只有本次验证码卡可以接收此操作。")
@@ -267,7 +362,7 @@ def private_task(store, data, run):
             if action == "resend":
                 if "code" in data or not fields["can_resend"]:
                     raise SiteConfigError("当前卡不能请求重新发送。")
-                return code_receipt(store, db, run, fields, "resend")
+                return input_receipt(store, db, run, fields, "resend")
             code = data.get("code")
             if (fields["code_error"] == "expired" or not isinstance(code, str) or not 1 <= len(code.strip()) <= 64
                     or not code.isprintable() or (fields["digits"] and len(code.strip()) != fields["digits"])):
@@ -282,7 +377,9 @@ def private_task(store, data, run):
             from .agent_browser import close_browser, BrowserTaskError
             from .browser_tasks import end_task
             handle = _unseal(task["handle"], run + "/browser")
-            end_task(store, db, run, "blocked", "skipped", "已跳过登录，先前的操作可按运行编号查看。")
+            receiver = _unseal(task["private_fields"], run + "/fields").get("purpose") == "receiver"
+            reason = "已拒绝向该接收方发送认证请求。" if receiver else "已跳过登录，先前的操作可按运行编号查看。"
+            end_task(store, db, run, "blocked", "skipped", reason)
         elif task["phase"] == "done":
             return {"run_id": run, "status": "closed", "reason": "本次任务已经结束。"}
         else:
@@ -298,7 +395,7 @@ def private_task(store, data, run):
         with store._transaction() as db:
             current = db.execute("SELECT phase,claim_token FROM browser_tasks WHERE run_id=?", (run,)).fetchone()
             if current["phase"] == "acting" and current["claim_token"] == fields["card_id"]:
-                return code_receipt(store, db, run, fields, receipt)
+                return input_receipt(store, db, run, fields, receipt)
             return {"status": "closed", "reason": "本次验证码卡已经更新。"}
     try:
         close_browser(handle)

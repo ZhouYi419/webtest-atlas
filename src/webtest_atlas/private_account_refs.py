@@ -14,6 +14,18 @@ def create_account_refs(db):
         expires_at INTEGER NOT NULL)""")
 
 
+def registered_target(db, text):
+    """没有网址时，只向原话中唯一点名的已登记站点签发带密码的引用。"""
+    if not isinstance(text, str) or not text:
+        raise SiteConfigError("请指定这组账号密码要登录的站点。")
+    words = text.casefold()
+    names = [name for (name,) in db.execute("SELECT DISTINCT site_name FROM site_entries")
+             if name.casefold() in words]
+    if len(names) != 1:
+        raise SiteConfigError("无法确定这组密码对应的站点。请加上一个网址，或只发要求，在本机卡填写。")
+    return names[0]
+
+
 def handle_account_ref(store, data):
     """同源私有输入可签发引用；守卫只查本对话归属，不向聊天返回账号。"""
     session = data.get("session")
@@ -36,13 +48,13 @@ def handle_account_ref(store, data):
         if not isinstance(value, str) or not 1 <= len(value) <= maximum or re.search(r"[\x00-\x1f\x7f]", value):
             raise SiteConfigError("请核对指定的部署和凭据。")
         payload[field] = value
-    if "password" in payload and not (payload.get("entry_url") or payload.get("site_name")):
-        raise SiteConfigError("请指定这组账号密码要登录的站点。")
     try:
         reference = str(UUID(data["request_id"])) if "request_id" in data else str(uuid4())
     except (ValueError, TypeError, AttributeError):
         raise SiteConfigError("本次输入的提交编号无效。") from None
     with store._transaction() as db:
+        if "password" in payload and not (payload.get("entry_url") or payload.get("site_name")):
+            payload["site_name"] = registered_target(db, data.get("scope_text"))
         db.execute("DELETE FROM private_account_refs WHERE expires_at<=?", (now,))
         prior = db.execute("SELECT session_id, identifier FROM private_account_refs WHERE account_ref=?", (reference,)).fetchone()
         if prior is not None:

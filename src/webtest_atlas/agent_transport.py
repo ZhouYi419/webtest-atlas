@@ -16,6 +16,15 @@ class BrowserTaskError(Exception):
     """可交给当前用户的固定原因；不携带驱动诊断、调用参数或页面原文。"""
 
 
+class ControlDenied(BrowserTaskError):
+    """操作未获许可，保留原运行；重复被拒时通知宿主中止自动重试。"""
+
+    def __init__(self, reason, repeated=False):
+        """只传递执行端生成的说明和重试状态，不透传页面数据。"""
+        super().__init__(reason)
+        self.repeated = repeated
+
+
 _UNAVAILABLE = "当前任务的浏览器已关闭或中断，请从站点重新打开。"
 _LIMIT = 16 * 1024 * 1024
 
@@ -97,6 +106,8 @@ def call_worker(handle: dict, operation: str, **arguments):
                 connection.sendall(request)
                 reply = _decode(stream)
         if "error" in reply:
+            if "repeated" in reply:
+                raise ControlDenied(reply["error"], reply["repeated"])
             raise BrowserTaskError(reply["error"])
         return reply["result"]
     except (OSError, ValueError, KeyError, TypeError):
@@ -138,6 +149,8 @@ def serve(dispatch) -> None:
                         reply = {"result": dispatch(operation, request["arguments"])}
                     except BrowserTaskError as exc:
                         reply = {"error": str(exc)}
+                        if isinstance(exc, ControlDenied):
+                            reply["repeated"] = exc.repeated
                     connection.sendall(_encode(reply))
                     if operation == "close":
                         return

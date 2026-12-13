@@ -1,3 +1,15 @@
+/* 撤销在原会话的输入区完成，未保存过授权时不占位。 */
+[data-atlas-receivers] {
+  max-width: var(--dsh-composer-card-max-width, 746px);
+  width: 100%; margin: auto; padding: 3px 8px; font-size: 13px; box-sizing: border-box;
+  & summary { width: fit-content; cursor: pointer; opacity: .8; padding: 5px; }
+  & details { max-height: 32dvh; overflow: auto; }
+  & details > div, & output { display: flex; align-items: center; gap: 12px; padding: 6px; justify-content: space-between; }
+  & code { display: block; overflow-wrap: anywhere; font-size: 12px; }
+  & button { flex: none; cursor: pointer; padding: 7px 9px; border: 1px solid currentColor; border-radius: 8px; color: inherit; background: transparent; font: inherit; }
+  & button:hover { background: light-dark(#edf2ff,#283653); }
+}
+
 /* 两种私有 iframe 使用相同的外边距，宿主的公开追问卡只继承卡片内的样式。 */
 body.atlas-frame {
   margin: 0;
@@ -47,8 +59,8 @@ html:has(> .atlas-frame) { scroll-padding-block: 7px; }
   & *, & *::before, & *::after { box-sizing: border-box; }
   & [hidden] { display: none !important; }
   & :is(h2, p) { margin: 0; }
-  & :is(button, input, select, textarea) { color: inherit; font: inherit; }
-  & :is(button, input, select, textarea):focus-visible { outline: 2px solid var(--card-focus); outline-offset: 2px; }
+  & :is(button, input, select) { color: inherit; font: inherit; }
+  & :is(button, input, select):focus-visible { outline: 2px solid var(--card-focus); outline-offset: 2px; }
   & button { cursor: pointer; }
   & button:disabled { cursor: default; }
 
@@ -82,11 +94,10 @@ html:has(> .atlas-frame) { scroll-padding-block: 7px; }
 
   & .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 13px; min-width: 0; }
   & .field { display: grid; gap: 5px; align-content: start; min-width: 0; font-size: 13px; font-weight: 610; }
-  & .field :is(input, select, textarea) { display: block; width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid var(--card-line-strong); border-radius: 8px; color: var(--card-ink); background: var(--card-surface); font-size: 14px; font-weight: 450; }
-  & .field textarea { min-height: 65px; resize: vertical; }
-  & .field :is(input, textarea)::placeholder { color: var(--card-subtle); }
+  & .field :is(input, select) { display: block; width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid var(--card-line-strong); border-radius: 8px; color: var(--card-ink); background: var(--card-surface); font-size: 14px; font-weight: 450; }
+  & .field input::placeholder { color: var(--card-subtle); }
   & .field [aria-invalid='true'] { border-color: var(--card-error); }
-  & .field :is(input, textarea, select):disabled { background: var(--card-well); }
+  & .field :is(input, select):disabled { background: var(--card-well); }
   & .card-body .field-grid:not(:has(.field:not([hidden]))) { display: none; }
   & #code { max-width: 300px; font-family: var(--card-mono); letter-spacing: .12em; }
   & #code::placeholder { font-family: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif; letter-spacing: normal; }
@@ -96,7 +107,6 @@ html:has(> .atlas-frame) { scroll-padding-block: 7px; }
   & .alert[data-tone='warning'] { background: var(--card-warning-bg); color: var(--card-warning); }
   & .alert[data-tone='error'] { background: var(--card-error-bg); color: var(--card-error); }
   & .alert:is([data-tone='warning'], [data-tone='error'])::before { content: '!'; display: grid; place-items: center; flex: none; width: 13px; height: 13px; margin-top: 3px; border: 1px solid; border-radius: 50%; font-size: 9px; font-weight: 700; line-height: 1; }
-  & .secret-note { color: var(--card-muted); font-size: 12px; overflow-wrap: anywhere; }
   & .reuse-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; padding: 10px 12px; color: var(--card-muted); background: var(--card-well); border: 1px solid var(--card-line); border-radius: 8px; overflow-wrap: anywhere; }
   & .reuse-summary strong { font-weight: 650; color: var(--card-ink); }
   & .reuse-summary small { display: block; margin-top: 2px; font-size: 12px; }
@@ -115,14 +125,35 @@ html:has(> .atlas-frame) { scroll-padding-block: 7px; }
   & :is(.quiet, .link-button):hover:enabled { color: var(--card-accent-ink); background: var(--card-accent-wash); }
   & :is(.quiet, .link-button):disabled { opacity: .58; }
 
+  &.receiver-card {
+    & .card-emblem { display: grid; place-items: center; }
+    & .receiver-route { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 7px 18px; align-items: baseline; margin: 0; }
+    & dt, & #receiver-note { color: var(--card-muted); font-size: 13px; }
+    & dd { margin: 0; overflow-wrap: anywhere; unicode-bidi: isolate; font: 14px/1.55 var(--card-mono); }
+    & #receiver-target { font-weight: 700; font-size: 16px; }
+    & #receiver p { margin-top: 13px; overflow-wrap: anywhere; }
+    & .card-actions { width: 100%; }
+    & #skip { margin-right: auto; }
+    & #remember-receiver { border: 1px solid var(--card-line-strong); padding-inline: 12px; color: var(--card-ink); background: var(--card-surface); }
+    & #remember-receiver:hover:enabled { background: var(--card-accent-wash); }
+    @media (max-width: 440px) {
+      & .receiver-route { gap: 4px 10px; }
+      & dd { font-size: 13px; }
+      & #receiver-target { font-size: 14px; }
+      & .card-footer { padding-inline: 8px; }
+      & .card-actions :is(button, #remember-receiver) { min-width: 0; padding-inline: 7px; }
+      & #receiver p { margin-top: 10px; }
+    }
+  }
+
   /* 卡头和选项共用几何图标，颜色随对应文字与主题变化。 */
   & :is(.card-emblem, .option-icon)::before, & :is(.card-emblem, .option-icon)::after { content: ''; position: absolute; }
   & [data-icon='site']::before { width: 17px; height: 13px; inset: 50% auto auto 50%; transform: translate(-50%, -50%); border: 1.5px solid; border-radius: 3px; }
   & [data-icon='site']::after { width: 15px; height: 1.5px; inset: calc(50% - 2px) auto auto 50%; transform: translateX(-50%); background: currentColor; }
   & [data-icon='environment']::before { width: 13px; height: 13px; inset: 50% auto auto 50%; transform: translate(-50%, -50%) rotate(45deg); border: 1.5px solid; border-radius: 3px; }
   & [data-icon='environment']::after { width: 4px; height: 4px; inset: 50% auto auto 50%; transform: translate(-50%, -50%); border-radius: 50%; background: currentColor; }
-  & :is([data-icon='lock'], [data-icon='command'])::before { width: 13px; height: 10px; inset: calc(50% + 2px) auto auto 50%; transform: translate(-50%, -50%); border: 1.5px solid; border-radius: 2.5px; }
-  & :is([data-icon='lock'], [data-icon='command'])::after { width: 7px; height: 5px; inset: calc(50% - 7px) auto auto 50%; transform: translateX(-50%); border: 1.5px solid; border-bottom: 0; border-radius: 4px 4px 0 0; }
+  & [data-icon='lock']::before { width: 13px; height: 10px; inset: calc(50% + 2px) auto auto 50%; transform: translate(-50%, -50%); border: 1.5px solid; border-radius: 2.5px; }
+  & [data-icon='lock']::after { width: 7px; height: 5px; inset: calc(50% - 7px) auto auto 50%; transform: translateX(-50%); border: 1.5px solid; border-bottom: 0; border-radius: 4px 4px 0 0; }
   & [data-icon='otp']::before { width: 16px; height: 13px; inset: 50% auto auto 50%; transform: translate(-50%, -50%); border: 1.5px solid; border-radius: 3px; }
   & [data-icon='otp']::after { width: 2px; height: 2px; inset: 50% auto auto 50%; transform: translate(-50%, -50%); border-radius: 50%; background: currentColor; box-shadow: -4px 0 currentColor, 4px 0 currentColor; }
   & [data-icon='mail']::before { width: 15px; height: 11px; inset: 50% auto auto 50%; transform: translate(-50%, -50%); border: 1.5px solid; border-radius: 2px; }
@@ -142,7 +173,7 @@ html:has(> .atlas-frame) { scroll-padding-block: 7px; }
     & .option { gap: 7px; padding-inline: 8px; }
     & .option-icon { display: none; }
     & .field-grid { grid-template-columns: minmax(0, 1fr); }
-    & .field :is(input, select, textarea) { font-size: 16px; }
+    & .field :is(input, select) { font-size: 16px; }
     & .card-footer { flex-wrap: wrap; gap: 4px 6px; min-height: 54px; padding-block: 6px; }
     & .card-actions { gap: 3px; }
     & :is(.quiet, .link-button) { padding-inline: 8px; }

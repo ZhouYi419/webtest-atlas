@@ -70,7 +70,8 @@ def test_address_change_removes_old_candidate_but_preserves_direct_history_and_u
     store.begin_site_read(unnamed, env)
     store.update_site_address("Aweb", env, new)
     with store._transaction() as db:
-        assert tasks.locate(store, db, old, None, None, True)[0]["deployment_id"] == history["deployment"]["deployment_id"]
+        for requested in (None, env):
+            assert tasks.locate(store, db, old, None, requested, True)[0]["deployment_id"] == history["deployment"]["deployment_id"]
         assert {row["entry_url"] for row in tasks.deployment_candidates(db, env)} == {new, unnamed}
         with pytest.raises(SiteConfigError, match="原环境"):
             tasks.locate(store, db, None, None, env, False, deployment_id=history["deployment"]["deployment_id"])
@@ -230,6 +231,7 @@ def test_task_busy_then_resumes_and_preserves_opaque_url(tmp_path, monkeypatch):
         return {"pid": os.getpid(), "port": 1, "token": "synthetic-handle"}, observation
 
     monkeypatch.setattr(tasks.browser, "start_browser", open_browser)
+    monkeypatch.setattr(tasks.browser, "browser_action", lambda connection, action: observation)
     monkeypatch.setattr(tasks.browser, "close_browser", lambda handle: None)
     first = tasks.start_task(store, address, "测试业务", "测试环境")
     run = first["run_id"]
@@ -257,8 +259,18 @@ def test_retry_uses_the_bound_conversation_and_original_deployment(tmp_path, mon
     def open_browser(url, **settings):
         """记录重开地址，并返回带可见拒绝原因的合成观察。"""
         opened.append(url)
-        return {"pid": os.getpid(), "port": 1, "token": "synthetic-handle"}, observation
+        return {"pid": os.getpid(), "port": 1, "token": "synthetic-handle", "url": url}, observation
 
+    def current_page(handle, action, **kwargs):
+        """两个窗口返回各自正文，已学习的公开入口须有真实查询操作。"""
+        if handle["url"] == address:
+            return observation
+        result = {"title": "业务入口", "snapshot": "- paragraph: 已查到公开记录"}
+        if action == "click":
+            result["performed"] = {"action": action, "role": "button", "name": "查询"}
+        return result
+
+    monkeypatch.setattr(tasks.browser, "browser_action", current_page)
     monkeypatch.setattr(tasks.browser, "start_browser", open_browser)
     monkeypatch.setattr(tasks.browser, "close_browser", lambda handle: None)
     first = tasks.start_task(store, address, "测试门户", "生产环境", login=True)["run_id"]
@@ -271,7 +283,8 @@ def test_retry_uses_the_bound_conversation_and_original_deployment(tmp_path, mon
     other = tasks.start_task(store, "https://other.example.test/", environment="测试环境")["run_id"]
     private_task(store, {"session": "other-chat", "action": "bind_browser"}, other)
     monkeypatch.setattr(tasks.browser, "clean_method", lambda handle, method: method)
-    tasks.finish_task(store, other, "found", "账号入口", method="打开查询入口")
+    tasks.step_task(store, other, "click", ref="s1:e1")
+    tasks.finish_task(store, other, "found", "已查到公开记录", method="打开查询入口")
     # 重新从磁盘读取，避免用仍在内存里的上一轮授权蒙混通过。
     reopened = Store(path)
     target = private_task(reopened, {**session, "action": "last_browser_target"}, None)

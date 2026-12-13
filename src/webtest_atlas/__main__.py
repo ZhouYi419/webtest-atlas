@@ -10,14 +10,16 @@ from typing import Literal
 from uuid import UUID
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel, Field
 
 from .browser import PageFailure, read_page
-from . import browser_tasks
+from . import browser_tasks, query_knowledge
 from .agent_browser import BrowserTaskError
+from .agent_transport import ControlDenied
 from .site_config import SiteConfigError
 from .landing import canonical_entry, read_landing
 from .login import start_login
-from .store import RunStoreVersionError, SiteSelectionError, Store
+from .store import RunStoreVersionError, SiteSelectionError, Store, _utc_now
 
 
 mcp = FastMCP("atlas")
@@ -170,10 +172,24 @@ async def browser_call(function, *args, **kwargs) -> dict:
             record = open_store().get(args[0])
             if record and record["finished_at"]:
                 return record
-            return {"run_id": args[0], "status": "needs_attention", "reason": str(exc)}
+            result = {"run_id": args[0], "status": "needs_attention", "reason": str(exc)}
+            if isinstance(exc, ControlDenied):
+                result["recovery"] = "stop_retry" if exc.repeated else "keep_run"
+            return result
         return {"status": "needs_attention", "reason": str(exc)}
     except (sqlite3.Error, OSError):
         return {"status": "error", "reason": "本机未能访问浏览器或保存运行，请按原运行编号查看步骤。"}
+
+
+class Discovery(BaseModel):
+    """把一次页面发现交给执行端核对，证据引用当前页面可见原文。"""
+
+    module: str
+    operation: str
+    status: Literal["verified", "observed", "denied", "pending"]
+    evidence: str | list[str]
+    parameters: list[str] = Field(default_factory=list)
+    method: str = ""
 
 
 @mcp.tool()
@@ -182,8 +198,11 @@ async def atlas_start_task(url: str | None = None, site_name: str | None = None,
                            previous_run_id: str | None = None,
                            login_method: Literal["password", "verification_code"] | None = None,
                            account_label: str | None = None, account_ref: str | None = None,
-                           deployment_id: str | None = None, all_sites: bool = False, site_names: list[str] | None = None) -> dict:
-    """只给环境可返回站点卡，选后传 deployment_id。明确多站都查传 environment、all_sites=true 和点名的 site_names，按返回的编号逐站办理。登录传 login=true。未指定方式就省略 login_method。用户指定密码或验证码才分别传 password 或 verification_code。account_label 只传真人点名的公开别名。可用 previous_run_id 沿用原部署。"""
+                           deployment_id: str | None = None, all_sites: bool = False, site_names: list[str] | None = None,
+                           mode: Literal["task", "explore"] = "task", goal: str | None = None,
+                           max_steps: int | None = None, max_seconds: int | None = None,
+                           resume_run_id: str | None = None) -> dict:
+    """沿确认的部署和账号开始。探索传 mode=explore，goal 写模块或业务目标并省略本次编号。具体查询也用 goal 按目标检索方法。预算未指定则沿用本机配置。继续已停止、中断或到期的探索仅传 mode=explore 和原 resume_run_id，按原部署和登录要求重新核实。只给环境可返回站点候选。明确登录传 login=true，方式明确时传 password 或 verification_code。account_label 只传真人点名的公开别名。previous_run_id 可沿用原部署。"""
     if login_method and not login:
         return {"status": "blocked", "reason": "指定登录方式时需要同时指定 login=true。"}
     try:
@@ -196,7 +215,9 @@ async def atlas_start_task(url: str | None = None, site_name: str | None = None,
     return await browser_call(browser_tasks.start_task, url, site_name, environment, login, new_account, account_number,
                               previous_run_id=previous_run_id, login_method=login_method,
                               account_label=account_label, account_ref=account_ref,
-                              deployment_id=deployment_id, all_sites=all_sites, site_names=site_names)
+                              deployment_id=deployment_id, all_sites=all_sites, site_names=site_names,
+                              mode=mode, goal=goal, max_steps=max_steps, max_seconds=max_seconds,
+                              resume_run_id=resume_run_id)
 
 
 @mcp.tool()
@@ -204,14 +225,16 @@ async def atlas_browser_step(run_id: str, action: str, ref: str | None = None, v
                              tab: int | None = None, username_ref: str | None = None,
                              password_ref: str | None = None, environment: str | None = None,
                              method_refs: dict[Literal["password", "verification_code"], str] | None = None,
-                             code_refs: list[str] | None = None) -> dict:
-    """普通数值滑块用 set_slider，ref 取当前控件，value 为目标数值字符串。业务图片按 image_choices 的图注用 click。wait_for_user 可用 ref 或 value 指出现场验证提示。loading 用 observe；needs_human_verification 时告知用户在原窗口验证并继续 observe。waiting_for_render 按用户回复 continue_render 或 cancel_render。choose_login 匹配身份，credentials 指明账号字段。发码后自动弹本机卡，站点自动发码或更正错码用 request_code。confirm_login 引用受保护页面原文。"""
+                             code_refs: list[str] | None = None, discovery: Discovery | None = None,
+                             method_id: str | None = None) -> dict:
+    """操作当前页面。use_method 传本次知识中选中的 method_id。checkpoint 传 discovery，走通查询立即保存 verified（method 写导航、条件和结果读法），看到入口用 observed，明确缺权用 denied，待确认用 pending。探索完成用 finish_exploration，用户要求停止用 stop_exploration。常规操作用实际快照引用。悬停展开菜单用 hover，滑块用 set_slider，图注图片用 click。加载用 observe。用户回复后可 continue_render 或 cancel_render。choose_login 确定方式及账号，credentials 指明身份字段。账号格式错误用 correct_account，密码被拒用 retry_credentials，两者传错误原文 value 和当前 username_ref、password_ref。submit_login 用当前实际登录按钮 ref 提交本次表单，send_code 在标准验证码框旁首次发码，request_code 开本机卡接收验证码，confirm_login 核对受保护页面原文。"""
     try:
         environment = environment_label(environment)
     except ValueError as exc:
         return {"status": "blocked", "reason": str(exc)}
     return await browser_call(browser_tasks.step_task, run_id, action, ref, value, tab, username_ref, password_ref,
-                              environment, method_refs=method_refs, code_refs=code_refs)
+                              environment, method_refs=method_refs, code_refs=code_refs,
+                              discovery=discovery.model_dump() if discovery else None, method_id=method_id)
 
 
 @mcp.tool()
@@ -222,6 +245,44 @@ async def atlas_finish_task(run_id: str, outcome: str, evidence: str | list[str]
                                 auth_unconfirmed=auth_unconfirmed)
     # 结束时只返回本次结论；历史详情由 get_run 按需查询，避免再次发送整段操作过程。
     return {key: value for key, value in record.items() if key != "steps"}
+
+
+@mcp.tool()
+def atlas_project_knowledge(run_id: str, action: Literal["view", "export", "remember_expectation"] = "view",
+                            goal: str | None = None, offset: int = 0, module: str | None = None,
+                            operation: str | None = None, expectation: str | None = None) -> dict:
+    """在已经确认的浏览器运行范围内查看或分页导出脱敏知识。仅用户明确要求记忆或纠正规则时，传 remember_expectation、所属模块、操作、用户预期原文。"""
+    try:
+        run = str(UUID(run_id))
+        if offset < 0 or (goal is not None and not 1 <= len(goal.strip()) <= 160):
+            raise ValueError("请提供有效的知识目标或分页位置。")
+        store = open_store()
+        with store._transaction(mode="rw" if action == "remember_expectation" else "ro") as db:
+            scope = db.execute("""SELECT t.deployment_id,d.environment,t.authenticated,t.account_id,s.site_name
+                FROM browser_tasks t JOIN deployments d USING(deployment_id)
+                LEFT JOIN site_entries s USING(deployment_id) WHERE t.run_id=?""", (run,)).fetchone()
+            if scope is None:
+                return {"status": "not_found", "reason": "找不到对应的浏览器任务。请核对运行号。"}
+            deployment = scope["deployment_id"]
+            account = scope["account_id"] if scope["authenticated"] else None
+            if action == "remember_expectation":
+                if not module or not operation or not expectation or (scope["account_id"] and not account):
+                    return {"status": "blocked", "reason": "请先核实运行身份，并提供模块、操作和用户明确给出的预期。"}
+                now = _utc_now()
+                source_step = store._step(db, run, "read", "已记录用户在对话中提供的业务预期。", now)
+                revision = query_knowledge.record_expectation(db, deployment_id=deployment, account_id=account,
+                    module=module, operation=operation, expectation=expectation, source_run=run,
+                    source_step=source_step, recorded_at=now)
+                return {"status": "saved", "run_id": run, "revision": revision, "source_step": source_step}
+            export = query_knowledge.export_methods(db, deployment, account, goal, offset=offset)
+            return {"status": "exported" if action == "export" else "read", "run_id": run,
+                    "site_name": scope["site_name"], "environment": scope["environment"], **export}
+    except (ValueError, SiteConfigError) as exc:
+        return {"status": "needs_attention", "reason": str(exc)}
+    except RunStoreVersionError as exc:
+        return {"status": "error", "reason": str(exc)}
+    except (sqlite3.Error, OSError):
+        return {"status": "error", "reason": "本机未能读取或更新已保存的知识。"}
 
 
 @mcp.tool()
@@ -262,7 +323,11 @@ def get_run(run_id: str) -> dict:
     except ValueError:
         return {"status": "invalid_id", "reason": "运行 ID 格式有误，请复制读取结果中的完整 ID。"}
     try:
-        record = open_store().get(key)
+        store = open_store()
+        record = store.get(key)
+        if record and record.get("exploration") and not record["finished_at"]:
+            # 先由历史查询收尾中断，再处理已经不能受理的待办。
+            record = browser_tasks.pending_stop(store, key) or record
     except RunStoreVersionError as exc:
         return {"status": "error", "reason": str(exc)}
     except (sqlite3.Error, OSError):
@@ -273,7 +338,7 @@ def get_run(run_id: str) -> dict:
 
 
 if __name__ == "__main__":
-    # 私密点名可早于第一次工具调用；由匹配版本的主宿主准备库，卡片进程只连接现有结构。
+    # 消息框可在首次工具调用前申请身份引用，主宿主负责准备匹配版本的运行库。
     try:
         open_store()
     except RunStoreVersionError as exc:

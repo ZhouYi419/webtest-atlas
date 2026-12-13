@@ -12,7 +12,11 @@
 <body class="atlas-frame">
   <main class="atlas-card" aria-labelledby="title">
     <header class="card-head">
-      <span class="card-emblem" id="emblem" data-icon="lock" aria-hidden="true"></span>
+      <span class="card-emblem" id="emblem" data-icon="lock" aria-hidden="true">
+        <svg id="shield" hidden viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7">
+          <path d="M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5Z"/><path d="M12 7v5m0 4v.1"/>
+        </svg>
+      </span>
       <div class="card-heading">
         <h2 id="title">登录站点</h2>
         <p class="card-context" id="target" hidden>
@@ -25,6 +29,14 @@
     </header>
     <form autocomplete="off">
       <div class="card-body">
+        <div id="receiver" hidden>
+          <dl class="receiver-route">
+            <dt>登录页</dt><dd id="receiver-source" dir="ltr"></dd>
+            <dt>接收方</dt><dd id="receiver-target" dir="ltr"></dd>
+          </dl>
+          <p id="receiver-impact"></p>
+          <p id="receiver-note"></p>
+        </div>
         <div class="reuse-summary" id="summary" hidden>
           <span class="option-icon" data-icon="user" aria-hidden="true"></span>
           <div><strong></strong><small></small></div>
@@ -61,6 +73,8 @@
           <button class="link-button" type="button" id="change-choice" hidden>更换账号或方式</button>
           <button class="link-button" type="button" id="resend-code" hidden>重新获取</button>
           <button class="quiet" id="skip" type="button" disabled>取消</button>
+          <button class="link-button" id="remember-receiver" type="button" hidden>记住并允许</button>
+          <button class="primary" id="once-receiver" type="button" hidden>仅允许本次</button>
           <button class="primary" id="login-submit" type="submit" disabled>继续登录</button>
         </div>
       </footer>

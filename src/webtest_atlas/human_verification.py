@@ -1,12 +1,15 @@
 """在可见网页中观察本人验证及其退出，只向浏览器任务返回是否仍在等待。"""
 
+from .browser_controls import PANEL_METHOD
+
 # 查同一个交互层上的真实登录方式。扫码面板可能在 iframe，方式切换仍由外层宿主提供。
 _SWITCHABLE = r"""surface => {
     const ordinary = /^(?:切换(?:至|到)?|使用|改用|用)?\s*(?:(?:账[号户](?:密码)?|密码|(?:短信|手机|邮箱)?验证码)(?:登[录陆])?|(?:sign in|log in) with (?:a |an )?(?:password|code)|password(?: login)?|(?:sms|email) code)$/i;
     return Array.from(surface.querySelectorAll('button,a[href],[role=tab],[role=button],label,summary')).some(el =>
         !el.closest('[inert],[aria-hidden=true],:disabled,[aria-disabled=true]') && el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})
-        && el.getClientRects().length && ordinary.test((el.getAttribute('aria-label') || el.title || el.innerText || '').trim()));
-}"""
+        && el.getClientRects().length && ((PANEL_METHOD)(el) ||
+            ordinary.test((el.getAttribute('aria-label') || el.title || el.innerText || '').trim())));
+}""".replace("PANEL_METHOD", PANEL_METHOD)
 
 FRAME_DESCRIPTION = r"""el => {
     const dialog = el.closest('dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]');

@@ -19,7 +19,7 @@ def handle_input(data: dict, path: Path) -> dict:
     """首个普通输入框可初始化新库；私有卡只访问宿主已准备并核对版本的运行库。"""
     action = data["action"]
     run = str(UUID(data["run"])) if "run" in data else None
-    no_card = {"run": None} if action == "pending" else {"status": "closed"}
+    no_card = {"pending": {"run": None}, "receivers": {"receivers": []}}.get(action, {"status": "closed"})
     try:
         store = Store(path, initialize=action == "composer_ready" and not path.exists())
     except FileNotFoundError:

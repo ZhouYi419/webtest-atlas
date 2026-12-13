@@ -46,3 +46,28 @@ def test_mixed_credentials_bind_target_and_retry(tmp_path):
         assert consume_account_ref(db, ref) == {k: request[k] for k in ("identifier", "password", "entry_url", "environment")}
     with pytest.raises(SiteConfigError, match="指定.*站点"):
         handle_account_ref(store, {k: v for k, v in request.items() if k != "entry_url"})
+
+
+def test_named_target_requires_one_registered_site(tmp_path):
+    """模型看不到密码，也不能凭自己猜的站名领取另一个站点的凭据。"""
+    from webtest_atlas.browser_tasks import claim_identity
+
+    store = Store(tmp_path / "atlas.sqlite3")
+    with store._transaction() as db:
+        target = store._bind_site(db, "青河", "测试环境", "https://first.example.test/")
+        other = store._bind_site(db, "江城", "测试环境", "https://second.example.test/")
+        production = store._bind_site(db, "青河", "生产环境", "https://prod.example.test/")
+    data = {"action": "reserve_account_ref", "session": "local-A", "identifier": "qa-user",
+            "password": "qa-sample", "environment": "测试环境"}
+    for words in ("只有账号没有目标", "青河和江城都要去"):
+        with pytest.raises(SiteConfigError, match="确定.*站点"):
+            handle_account_ref(store, {**data, "scope_text": words})
+    words = "帮忙捎上本次回执，测试环境，用这组信息进青河。"
+    ref = handle_account_ref(store, {**data, "scope_text": words})["account_ref"]
+    for wrong in (other, production):
+        with pytest.raises(SiteConfigError, match="目标不符"), store._transaction() as db:
+            claim_identity(db, ref, wrong, wrong["entry_url"], "password")
+    with store._transaction() as db:
+        assert claim_identity(db, ref, target, target["entry_url"], "password") == (
+            "qa-user", {"username": "qa-user", "password": "qa-sample"})
+    assert words.encode() not in store.db_path.read_bytes()

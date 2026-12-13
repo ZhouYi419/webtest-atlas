@@ -15,7 +15,7 @@ import pytest
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from webtest_atlas.store import RUN_STORE_VERSION
+from webtest_atlas.store import RUN_STORE_VERSION, Store
 
 
 @asynccontextmanager
@@ -45,7 +45,7 @@ def test_stdio_history(tmp_path):
             tools = await first.list_tools()
             assert {t.name for t in tools.tools} == {
                 "read_demo_page", "login_site", "get_run", "open_site", "update_site_address",
-                "atlas_start_task", "atlas_browser_step", "atlas_finish_task",
+                "atlas_start_task", "atlas_browser_step", "atlas_finish_task", "atlas_project_knowledge",
             }
             login = await call(first, "login_site", {})
             assert login["kind"] == "login" and login["status"] == "blocked" and "配置" in login["reason"]
@@ -87,6 +87,41 @@ def test_incompatible_run_database_explains_version_before_creating_login(tmp_pa
 
     asyncio.run(exercise())
     assert path.read_bytes() == original
+
+
+def test_stdio_knowledge_revision_is_readable_after_restart(tmp_path):
+    """对已结束的公开探索保存业务规则，两次独立的 MCP 会话都能核对规则来源。"""
+    path = tmp_path / "knowledge.sqlite3"
+    store = Store(path)
+    with store._transaction() as db:
+        deployment = store._resolve_entry(db, "http://127.0.0.1:32145/", "测试环境")
+        run, _ = store._begin(db, "read", None, "已开始观察站点。")
+        db.execute("INSERT INTO browser_tasks(run_id,deployment_id,phase,new_account) VALUES(?,?,'done',0)",
+                   (run, deployment["deployment_id"]))
+        store._finish(db, run, "read", "已结束探索。", None, None)
+
+    async def exercise():
+        """从项目知识工具提交两次更正，重启后核对最新规则和此前版本。"""
+        target = {"run_id": run, "module": "申请管理", "operation": "申请查询"}
+        async with atlas_session(path) as first:
+            for expected in ("无记录时显示未找到", "无记录时显示没有匹配的申请"):
+                result = await call(first, "atlas_project_knowledge", {
+                    **target, "action": "remember_expectation", "expectation": expected,
+                })
+                assert result["status"] == "saved"
+        async with atlas_session(path) as second:
+            result = await call(second, "atlas_project_knowledge", {"run_id": run, "action": "export", "goal": "申请查询"})
+            assert result["status"] == "exported"
+            rule, = result["expectations"]
+            assert rule["expectation"] == "无记录时显示没有匹配的申请"
+            assert [revision["expectation"] for revision in rule["revisions"]] == [
+                "无记录时显示没有匹配的申请", "无记录时显示未找到",
+            ]
+            history = await call(second, "get_run", {"run_id": run})
+            assert all(any(step["seq"] == revision["source_step"] for step in history["steps"])
+                       for revision in rule["revisions"])
+
+    asyncio.run(exercise())
 
 
 def test_unexpected_landing_failure_is_terminal_and_retryable(tmp_path, monkeypatch):

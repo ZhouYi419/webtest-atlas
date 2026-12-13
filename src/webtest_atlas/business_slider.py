@@ -5,6 +5,7 @@ from time import monotonic
 
 from .agent_transport import BrowserTaskError
 
+SLIDER_UNAVAILABLE = "当前控件没有可操作并核实数值的业务滑块。"
 
 # 从控件标准属性取得值和方向；原生控件的步长及上下界由同配置的离线副本校验。
 _SLIDER = """(el, target) => {
@@ -77,7 +78,7 @@ def set_slider(control, value):
         raise BrowserTaskError("请提供有限的业务滑块目标数值。")
     slider = control.evaluate(_SLIDER, target)
     if not slider or slider["value"] is None or not control.is_visible() or slider["disabled"]:
-        raise BrowserTaskError("当前控件没有可操作并核实数值的业务滑块。")
+        raise BrowserTaskError(SLIDER_UNAVAILABLE)
     if not slider["valid"]:
         raise BrowserTaskError("目标值不符合当前滑块的范围或步长。")
     current = slider["value"]

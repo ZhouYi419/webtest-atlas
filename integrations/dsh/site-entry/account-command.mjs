@@ -1,42 +1,25 @@
-// 私有指令只输出重新组装的站点、明确方式和本机引用。原始文字不会写入 DSH 消息或草稿。
-export function parseAccountCommand(value) {
-  if (typeof value !== 'string' || value.length > 2000) return null
-  const command = value.trim().replace(/^[\s]*(?:请帮我|请|帮我|麻烦)\s*/u,'').replace(/[。！!]+$/u,'')
-  const matches = [...command.matchAll(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,63}|(?<![A-Z\d])(?:\+\d[\d -]{6,19}\d|1[3-9]\d{9})(?![A-Z\d])/giu)]
-  if (matches.length !== 1) return null
-  const identifier = matches[0][0]
-  const cleaned = command.replace(identifier,'●')
-  // 两种常用顺序均可，余下文字只接受一个明确的站名或 HTTP 网址及可选环境。
-  const identity = '(?:用|使用|以)\\s*(?:手机号(?:码)?|邮箱|账号)?\\s*●\\s*(?:的)?\\s*'
-  const mode = '(短信验证码|邮箱验证码|验证码|账号密码|密码)?(?:方式)?'
-  const forward = cleaned.match(new RegExp('^' + identity + mode + '\\s*登[录陆]\\s*(.*)$','u'))
-  const reverse = cleaned.match(new RegExp('^登[录陆]\\s*(.+?)[，,\\s]+' + identity + mode + '(?:登[录陆])?$','u'))
-  if (!forward && !reverse) return null
-  const method = forward ? forward[1] : reverse[2]
-  const targetText = (forward ? forward[2] : reverse[1]).trim()
-  const targetParts = targetText.split(/\s*[，,]\s*/u)
-  let [target, environment] = targetParts
-  if (targetParts.length > 2 || (environment && !/^[\p{L}\p{N}_ -]{1,35}环境$/u.test(environment))) return null
-  if (/^https?:\/\//iu.test(target)) {
-    try {
-      const url = new URL(target)
-      if (url.username || url.password || /[\s\\<>]/u.test(target)) return null
-    } catch { return null }
-    // 可访问地址本身会进入普通工具；含秘密的 URL 或附加口令不能伪装成公开目标。
-    if (/[?&#](?:password|passwd|secret|token|key|otp|code)=/iu.test(target)) return null
-  } else if (target && (!/^[\p{L}\p{N}_][\p{L}\p{N}_. -]{0,62}$/u.test(target)
-      || /密码|口令|验证码|\b(?:password|passwd|secret|token|otp)\b/iu.test(target))) return null
-  if (environment && /密码|口令|验证码/iu.test(environment)) return null
-  const label = method?.includes('验证码') ? '验证码' : method?.includes('密码') ? '密码' : ''
-  const scope = target ? '登录' + target : '登录上次站点'
-  return {identifier, commandPrefix:scope + (environment ? '，' + environment : '') + (label ? '，使用' + label + '登录' : '') + '，使用本机身份引用 '}
-}
-
 // 凭据只在用户明确提交时解析；带标签但无法拆分的文字留在本机修正。
 const identityLabel = '(?:登录账号|用户名|账号|帐号|账户|手机号(?:码)?|邮箱|username|account|email)'
 const passwordLabel = '(?:登录密码|密码|口令|password|passwd)'
-const secretLead = /(?:密码|口令|账号|帐号|账户|用户名|手机号(?:码)?|邮箱|password|passwd|username|account|email)\s*(?:[:：=]|为|是)|(?:密码|口令|用户名|password|passwd|username)\s+\S|[\w.+%-]+@[\w.-]+\.[a-z]{2,}|(?<!\d)1[3-9]\d{9}(?!\d)|(?:验证码|token|secret|otp)\s*[:：=为是]/iu
-const urlToken = /https?:\/\/[^\s，。；、,;“”「」"'<>]+/giu
+// 中文标签后紧跟字母、数字、常用符号或引号时，值的起点已明确。“账号管理”等普通中文词语仍按原话发送。
+const attachedValue = /(?<=\p{Script=Han})(?=[A-Za-z0-9_@#$%&*+“「"'-])/u.source
+const attachedField = new RegExp('(?:' + identityLabel + '|' + passwordLabel + '|验证码)' + attachedValue,'iu')
+const privateLabel = new RegExp('(?:' + identityLabel + '|' + passwordLabel
+  + '|验证码|token|secret|otp|api[_-]?key)["\\x27”\\x60]?\\s*(?:[:：=为是]|[“「"\\x27])','iu')
+const spacedField = new RegExp('(?:^|[\\s，,；;。])(?:' + identityLabel + '|' + passwordLabel + ')\\s+\\S','iu')
+const urlToken = /https?:\/\/[^\s，。！？；、,;“”「」"'<>]+/giu
+const contact = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,63}|(?<![A-Z\d])(?:\+\d[\d -]{6,19}\d|1[3-9]\d{9})(?![A-Z\d])/giu
+
+// 站名和环境可以连写，显式命名的自定义环境则始终使用原值。
+export const standardEnvironments = ['生产','测试','开发','预发']
+
+// 仅从明确标记的字段或常用部署名绑定范围；不把“登录青河测试环境”整句当成环境名。
+function credentialEnvironment(text) {
+  const explicit = /(?:^|[\s，,；;。])环境\s*[:：=]\s*([\p{L}\p{N}_-]{1,35})(?=$|[\s，,；;。])/u.exec(text)?.[1]
+  if (explicit) return standardEnvironments.includes(explicit) ? explicit + '环境' : explicit
+  const labels = standardEnvironments.map(name => name + '环境').filter(name => text.includes(name))
+  return labels.length === 1 ? labels[0] : undefined
+}
 
 // 公开范围只取有明确分隔的地址。账号、口令、URL 用户信息和临时参数均不能作为草稿。
 export function publicDraftScope(value) {
@@ -70,74 +53,79 @@ function publicUrl(text) {
 
 // 读取带标签的凭据值。引号允许密码包含空格与逗号，未闭合的引号会使整条指令保留在本机。
 function fieldPattern(label) {
-  const value = '“([^”]+)”|「([^」]+)」|"([^"]+)"|\\x27([^\\x27]+)\\x27|([^\\s，,；;。\\x22\\x27“”「」]+)'
-  return new RegExp('(?:^|(?<=[\\s，,；;。]))(?:用|使用)?' + label + '(?:\\s*(?:为|是)?\\s*[:：=]\\s*|\\s*[为是]\\s*|\\s+)(' + value + ')', 'giu')
+  const value = '“([^”]+)”|「([^」]+)」|"([^"]+)"|\\x27([^\\x27]+)\\x27|([^\\s，,；;。！？、\\x22\\x27“”「」]+)'
+  const separator = '(?:\\s*(?:为|是)?\\s*[:：=]\\s*|\\s*[为是]\\s*|\\s+|' + attachedValue + ')'
+  return new RegExp('(?:^|(?<=[\\s，,；;。！？、]))(?:用|使用)?' + label + separator + '(' + value + ')(?=$|[\\s，,；;。！？、])', 'giu')
 }
 
-// 将混合指令拆成 DPAPI 密封材料和公开目标、环境、业务指令；未识别的尾句必须先由用户修正。
-export function prepareComposerText(text) {
-  const refuse = {reason:'请分别标明站点、账号和密码。自由业务描述可写成“任务：……”；验证码请填本机验证码卡。'}
-  if (typeof text !== 'string' || !text.trim() || text.length > 12000) return refuse
-  if ([...text.matchAll(urlToken)].some(match => !publicUrl(match[0]))) return refuse
-  const named = parseAccountCommand(text)
-  if (named) return named
-  const ordinary = text.replace(/(?:账号密码|密码|验证码)(?:方式)?登[录陆]/gu,'登录')
-  const suspicious = /(?:密码|口令|验证码|账号|用户名|账户|手机号|邮箱)(?=[A-Za-z\d])|(?:登录|登入|登陆)[\s\S]*?(?:密码|口令)(?![登方])|(?:账号|密码|口令|验证码|username|password|passwd|secret|token|api[_-]?key|otp)["'”\x60]?\s*[:：=]|(?:authorization\s*:\s*)?bearer\s+\S+/iu.test(ordinary)
-  if (!suspicious && !secretLead.test(ordinary) && !new RegExp('(?:^|[\\s，,；;。])' + identityLabel + '\\s+\\S','iu').test(ordinary)) {
-    return {command:text}
-  }
+// 普通消息和拆出账密后的剩余文字用同一套检查。只识别可能携带私密值的写法，不判断用户想做什么业务。
+function hasPrivateInput(words) {
+  return privateLabel.test(words) || spacedField.test(words) || attachedField.test(words)
+    || /[\w.+%-]+@[\w.-]+\.[a-z]{2,}|(?<!\d)1[3-9]\d{9}(?!\d)|\bbearer\s+\S+/iu.test(words)
+    || /(?:密码|口令|用户名|password|passwd|username)\s+\S/iu.test(words)
+    || /(?:验证码|\botp|\btoken|\bsecret|\bapi[_-]?key)\s+[\w.-]+|本机身份引用\s+[\da-f-]{36}/iu.test(words)
+}
+
+// 私密值不能发给模型猜边界。未引用的值中出现连续自然语言分词时，仅在本机要求明确分隔。
+const privateWords = new Intl.Segmenter('zh-CN',{granularity:'word'})
+function uncertainBoundary(value) {
+  const words = [...privateWords.segment(value)].filter(item => item.isWordLike)
+  return words.length > 1 && words.some(({segment}) => [...segment].some(char => char.codePointAt(0) > 127))
+}
+
+// 只定位敏感值。带标签的字段和独立联系方式都按原位置替换，不移动相邻的否定、问题或任务。
+function maskCredentials(text) {
   const fields = {}
-  let remainder = text
-  for (const [label,key] of [[identityLabel,'identifier'],[passwordLabel,'password']]) {
-    const hits = [...remainder.matchAll(fieldPattern(label))]
-    if (hits.length > 1) return refuse
-    if (hits.length === 1) {
-      const hit = hits[0]
-      fields[key] = hit.slice(2).find(part => part !== undefined)
-      remainder = remainder.slice(0,hit.index) + '，' + remainder.slice(hit.index+hit[0].length)
+  let masked = text
+  for (const [label,key,marker] of [[identityLabel,'identifier','〔本机账号〕'],[passwordLabel,'password','〔本机密码〕']]) {
+    const hits = [...masked.matchAll(fieldPattern(label))]
+    if (hits.length > 1) return {reason:'一条消息只能带一组账号和密码，请分开发送。'}
+    if (!hits.length) continue
+    const hit = hits[0]
+    const value = hit.slice(2).find(part => part !== undefined)
+    if (hit[1] === value && (key === 'identifier' ? /密码|口令/u : /账号|账户|用户名/u).test(value)) {
+      return {reason:'账号和密码连在一起了，请在两个字段之间留一个空格或逗号。'}
     }
-  }
-  if (!fields.identifier || (fields.password && fields.password.length > 2048) || secretLead.test(remainder)) return refuse
-  // 用户可显式指定任意公开任务描述，整段保留中文标点，同时禁止从业务描述追加登录目标或夹带其他秘密。
-  const task = /(?:^|[\s，,；;。])任务\s*[:：=]\s*([\s\S]+)$/u.exec(remainder)
-  if (task) {
-    if (task[1].length > 2000 || /https?:\/\/|(?:密码|口令|验证码|账号|用户名|token|secret|password|passwd|otp)["'”]?\s*[:：=为是]/iu.test(task[1])) return refuse
-    remainder = remainder.slice(0,task.index)
-  }
-  const addresses = [...remainder.matchAll(urlToken)]
-  if (addresses.length > 1 || (addresses.length && !publicUrl(addresses[0][0]))) return refuse
-  if (addresses.length) {
-    fields.entry_url = addresses[0][0]
-    remainder = remainder.replace(fields.entry_url,'，')
-  }
-  const publicParts = []
-  for (const fragment of remainder.split(/[，,；;。\n]+/u)) {
-    const part = fragment.trim().replace(/^(?:请帮我|请|帮我)\s*/u,'')
-    if (!part || /^(?:(?:用|使用|登录|登陆|接入|登记|打开|查看|访问|入口|地址|网址|站点|网站|到|的|并|[:：=])\s*)+$/u.test(part)) continue
-    const environment = /^(?:环境\s*[:：=]\s*([\p{L}\p{N}_-]{1,30})|([\p{L}\p{N}_-]{1,30})环境)$/u.exec(part)
-    if (environment && !fields.environment) {
-      const label = environment[1] || part
-      fields.environment = /^(?:测试|生产|预发|开发)$/u.test(label) ? label + '环境' : label
-      continue
+    if (hit[1] === value && uncertainBoundary(value)) {
+      return {reason:'无法确定账号或密码在哪里结束。请在后面的要求前留空格，或用引号包住完整的值。'}
     }
-    const site = /^(?:(?:站点|网站|站名)\s*[:：=]\s*|(?:登录|登陆)\s*)([\p{L}\p{N}_.-]{1,63})$/u.exec(part)
-    if (site && !fields.site_name) { fields.site_name = site[1]; continue }
-    if (/^(?:然后|再|先)?(?:了解|查询|查找|查看|核对|打开|读取|搜索|查|告诉我|给我|列出|汇总|返回|总结|展示|说明)[\p{L}\p{N}_# -]{1,100}$/u.test(part)) {
-      publicParts.push(part)
-      continue
-    }
-    return refuse
+    fields[key] = value
+    // “使用账号…”中的“使用”属于用户的要求，保留动词。
+    const prefix = hit[0].match(/^(?:使用|用)(?!户名)/u)?.[0] ?? ''
+    masked = masked.slice(0,hit.index) + prefix + marker + masked.slice(hit.index + hit[0].length)
   }
-  if (!fields.entry_url && !fields.site_name) return refuse
-  const pieces = ['登录' + (fields.entry_url || fields.site_name)]
-  if (fields.entry_url && fields.site_name) pieces.push('站点：' + fields.site_name)
-  if (fields.environment) pieces.push('环境：' + fields.environment)
-  if (fields.password) pieces.push('使用密码登录')
-  if (task) publicParts.push('任务：' + task[1].trim())
-  pieces.push(...publicParts,'使用本机身份引用 ')
-  const commandPrefix = pieces.join('，')
-  if ([fields.identifier,fields.password].some(value => value && commandPrefix.includes(value))) {
-    return {reason:'站点或业务描述里重复出现了本次账号或密码。请从公开部分移除后再发送。'}
+  const contacts = [...masked.matchAll(contact)]
+  if (contacts.length && (fields.identifier || contacts.length > 1)) {
+    return {reason:'一条消息只能带一个账号，请分开发送。'}
   }
-  return {...fields,commandPrefix}
+  if (contacts.length) {
+    fields.identifier = contacts[0][0]
+    masked = masked.replace(fields.identifier,'〔本机账号〕')
+  }
+  if (hasPrivateInput(masked) || (fields.password && !fields.identifier)) {
+    return {reason:'未能安全分开私密信息。可以只发站点和要求，在本机卡填写账号、密码或验证码。'}
+  }
+  return {fields,masked}
+}
+
+// 本机只负责隐私和凭据的使用范围。普通消息原样通过，DSH 从脱敏原句决定是否操作浏览器。
+export function prepareComposerText(text) {
+  if (typeof text !== 'string' || !text.trim() || text.length > 12000) return {reason:'请发送 1 至 12000 个字符。'}
+  if (text.includes('〔本机账号〕') || text.includes('〔本机密码〕')) return {reason:'请不要复制本机占位符，按需在本机卡填写。'}
+  const {fields,masked,reason} = maskCredentials(text)
+  if (reason) return {reason}
+  const addresses = [...masked.matchAll(urlToken)].map(match => match[0])
+  if (addresses.some(address => !publicUrl(address) || address.includes('〔本机'))) {
+    return {reason:'请使用不含账号、口令或临时密钥的站点地址。'}
+  }
+  if (!fields.identifier) return {command:text}
+  if (addresses.length > 1) return {reason:'这组账号密码只能绑定一个登录地址，请把其他网址分开发送。'}
+  if (fields.identifier.length > 256 || fields.password?.length > 2048) return {reason:'账号或密码过长，请在本机卡填写。'}
+  if (Object.values(fields).some(value => masked.includes(value))) {
+    return {reason:'公开部分重复出现了本次账号或密码，请移除后再发送。'}
+  }
+  if (addresses.length) fields.entry_url = addresses[0]
+  const environment = fields.password && credentialEnvironment(masked.replace(urlToken,' '))
+  if (environment) fields.environment = environment
+  return {...fields, publicText:masked}
 }

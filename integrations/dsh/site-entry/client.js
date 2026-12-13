@@ -1,4 +1,4 @@
-// 由 DSH 加载到本项目的原生会话，在可以打字的位置标出当前支持的输入。
+// 在 DSH 原生会话中接入 Atlas 消息输入、站点选择和本机登录卡。
 window.__ModuleLoader__.load({
   id: 'webtest-atlas-site-entry',
   factory(require) {
@@ -267,50 +267,52 @@ window.__ModuleLoader__.load({
     // 会话切换或由空态进入已有会话时重新绑定，迟到的接收回执不能送往另一个会话。
     function ComposerSlot(props) { return createElement(AtlasComposer,{...props,key:props.id}) }
 
-    // 普通输入框保留原生草稿、附件和发送功能；完整登录标识在独立 iframe 接收。
-    function PrivateCommand({id,sendReceipt}) {
-      const frame = useRef(null)
-      const trigger = useRef(null), returnFocus = useRef(false)
-      const pending = useRef(false)
-      const [open,setOpen] = useState(false)
-      const [height,setHeight] = useState(164)
+    // 原对话只显示其使用过的授权。撤销直接走本机接收端，不经过模型或聊天文本。
+    function ReceiverAccess({id}) {
+      const [rules,setRules] = useState([])
+      const [status,setStatus] = useState('')
+      const [busy,setBusy] = useState(false)
+      const summary = useRef(null)
+      // 服务端重算作用域，客户端仅持有待撤销规则的标识。
+      async function request(rule) {
+        const response = await fetch('/atlas-private/input',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({session:id,action:rule ? 'revoke_receiver' : 'receivers',rule_id:rule}),cache:'no-store'})
+        if (!response.ok) throw new Error()
+        const data = await response.json()
+        if (!Array.isArray(data.receivers)) throw new Error()
+        return data.receivers
+      }
       useEffect(() => {
-        if (!open) {
-          // 取消后重新挂载入口，把焦点还给打开卡片的用户。
-          if (returnFocus.current) {
-            returnFocus.current = false
-            trigger.current?.focus({preventScroll:true})
-          }
-          return
-        }
-        // 仅处理本会话的私有 iframe 回执。送入 DSH 的字符串必须由本机端替换过身份标识。
-        async function receive(event) {
-          if (event.origin !== location.origin || !frame.current || event.source !== frame.current.contentWindow || event.data?.session !== id) return
-          const {type,command,height} = event.data
-          if (type === 'atlas-command-close') {
-            if (!pending.current) {
-              returnFocus.current = true
-              setOpen(false)
-            }
-            return
-          }
-          if (type === 'atlas-command-size' && Number.isInteger(height)) { setHeight(Math.min(Math.max(height,100),520)); return }
-          if (type !== 'atlas-command-send' || pending.current || typeof command !== 'string'
-              || !/本机身份引用 [\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu.test(command)) return
-          pending.current = true
-          try { await sendReceipt(command); setOpen(false) }
-          catch { frame.current?.contentWindow?.postMessage({type:'atlas-command-failed',session:id},location.origin) }
-          finally { pending.current = false }
-        }
-        window.addEventListener('message',receive)
-        return () => window.removeEventListener('message',receive)
-      },[open,id,sendReceipt])
-      if (open) return createElement('iframe',{ref:frame,title:'本机私密点名',src:'/atlas-private/command#' + new URLSearchParams({session:id}),
-        style:{width:'100%',height:height+'px',maxHeight:'60dvh',border:0,colorScheme:'inherit'}})
-      return createElement('button',{ref:trigger,type:'button','data-atlas-private-command':'',onClick:() => setOpen(true)},'私密点名')
+        let live = true
+        request().then(items=>{ if (live) setRules(items) }).catch(()=> {
+          if (live) setStatus('暂时无法读取本机授权。')
+        })
+        return () => { live = false }
+      },[id])
+      // 撤销不影响已有会话。处理后把键盘焦点移回列表说明。
+      async function revoke(rule) {
+        if (busy) return
+        setBusy(true)
+        try {
+          setRules(await request(rule.id))
+          setStatus('已撤销，已有登录会话不受影响。')
+          summary.current?.focus()
+        } catch { setStatus('未能撤销，请重试。') }
+        finally { setBusy(false) }
+      }
+      if (!rules.length && !status) return null
+      return createElement('div',{'data-atlas-receivers':''},
+        rules.length > 0 && createElement('details',{},
+          createElement('summary',{ref:summary},'登录授权（' + rules.length + '）'),
+          rules.map(rule=>createElement('div',{key:rule.id},
+            createElement('div',{},rule.environment + ' · ' + (rule.purpose === 'issue' ? '发送验证码' : '登录'),
+              createElement('code',{dir:'ltr'},rule.source + ' → ' + rule.target)),
+            createElement('button',{type:'button',disabled:busy,onClick:()=>revoke(rule)},'撤销授权')))),
+        status && createElement('output',{role:'status'},status,
+          createElement('button',{type:'button',onClick:()=>setStatus('')},'关闭')))
     }
 
-    // 空白及已有会话共用输入框上方的插槽，随宿主配色和字体显示。
+    // 输入框上方只显示当前会话的本机卡或任务通知，空闲时不占位。
     function SiteEntryHint({ sessionId, session, sendReceipt }) {
       const id = sessionId ?? session?.sessionId
       const frame = useRef(null)
@@ -373,15 +375,16 @@ window.__ModuleLoader__.load({
       if (card?.session === id && card?.run) return createElement('iframe', {
         key:card.run + '-' + card.revision, ref:frame, title:'当前站点的本机登录卡',
         src:'/atlas-private/card#' + new URLSearchParams({session:id,run:card.run}),
-        style:{width:'100%',height:height+'px',maxHeight:'min(60dvh, 680px)',border:0,colorScheme:'inherit'},
+        style:{width:'100%',height:height+'px',maxHeight:'min(78dvh, 680px)',border:0,colorScheme:'inherit'},
       })
+      if (!notice) return id ? createElement(ReceiverAccess,{key:id,id}) : null
       return createElement('div', {
         'data-atlas-site-entry-hint': '',
         style: {
           boxSizing: 'border-box', width: '100%', maxWidth: 'var(--dsh-composer-card-max-width)',
           marginInline: 'auto', padding: '0.35em 1em', fontSize: '0.85em', lineHeight: 1.5,
         },
-      }, notice || '发网址可查看站点。登录时可在消息中标明账号和密码，验证码填本机卡。', id && createElement(PrivateCommand,{key:id,id,sendReceipt}))
+      }, notice)
     }
 
     return {

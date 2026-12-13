@@ -10,6 +10,7 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from playwright.sync_api import Error, Locator, Page, Request, Route, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 from .browser import PageFailure
+from .browser_controls import AGREEMENT_STATE, OTHER_ACCOUNT, PANEL_METHOD, labels, unsafe_login_label, write_target
 from .site_config import _path
 
 
@@ -288,7 +289,11 @@ class _LandingTraffic:
             if self.status and elapsed >= 1.0:
                 document = self.documents
                 titles = heading.all_inner_texts()
-                has_password = bool(password.count())
+                # 在查找页签之前记录应用壳。若查找过程中才挂载表单，不能拿新正文给上一次空结果作证。
+                has_password, shell = password.evaluate_all("""fields => [
+                    fields.length > 0,
+                    !!document.querySelector('script[src]') && !document.body?.innerText.trim()
+                ]""")
                 # 明确要求登录时，先出现的标题不能代表表单已经挂载；给异步控件有限时间。
                 ready = titles or has_password or elapsed >= 2.5
                 inspect_login = expect_login or (detect_login and (_login_path(self.page.url) or self.page.url != entry))
@@ -302,7 +307,6 @@ class _LandingTraffic:
                     ready = links or wait >= _LOGIN_RENDER_SECONDS
                     if ready and not links and self.deadline - monotonic() > 1:
                         # 首屏只有应用壳时，模块下载和后续异步挂载可明显晚于页面标题。
-                        shell = self.page.evaluate("!!document.querySelector('script[src]') && !document.body?.innerText.trim()")
                         if self.pending_scripts or monotonic() - self.last_script < 2 or (shell and elapsed < _LOGIN_SHELL_SECONDS):
                             ready = False
                 if ready:
@@ -328,7 +332,6 @@ LOGIN_FORM = "form:has(input[type=password]:visible):visible"
 LOGIN_ACCOUNT = ":is(input[autocomplete~=username],input[type=email],input[type=tel],input:not([type]),input[type=text]):visible"
 LOGIN_SUBMIT = ":is(button[type=submit],input[type=submit],button:not([type])):visible"
 _LOGIN_BUTTON = re.compile(r"^\s*(?:(?:立即|安全|确认|用户|账号|账户|帐号)?\s*登\s*[录陆]|log\s*in|sign\s*in)\s*$", re.I)
-_OTHER_ACCOUNT_ACTION = re.compile(r"注册|重[设置]|改密|修改密码|找回|创建账号|sign[ -]?up|register|reset|change password|create account", re.I)
 _CHECKBOX = "input[type=checkbox],[role=checkbox]:not(:has(input[type=checkbox]))"
 _LOGIN_TITLE = re.compile(r"(?:^|[\s|｜·:：–—-])(?:(?:用户|账号|账户|会员|管理员|系统|后台|统一)?登[录陆]"
                           r"|log[ -]?in|sign[ -]?in)(?:$|[\s|｜·:：–—-])", re.I)
@@ -343,8 +346,15 @@ def _login_path(url: str) -> bool:
 
 def switch_password_mode(page: Page) -> bool:
     """只点击唯一、明确的密码登录模式，跳过提交按钮、导航链接和单独的静态标题。"""
+    linked = page.locator('[role=tab][aria-controls]')
     candidates = (page.get_by_text(_PASSWORD_MODE).or_(page.get_by_role("tab", name=_PASSWORD_MODE))
                   .or_(page.get_by_role("button", name=_PASSWORD_MODE)))
+    if linked.count():
+        # 仅合并能由控件实际关联到密码面板的页签，避免选中验证码或注册。
+        indices = linked.evaluate_all("""tabs => tabs.flatMap((tab, i) =>
+            (PANEL_METHOD)(tab) === 'password' ? [i] : [])""".replace("PANEL_METHOD", PANEL_METHOD))
+        for index in indices:
+            candidates = candidates.or_(linked.nth(index))
     matches = candidates.evaluate_all("""elements => {
         const targets = new Map();
         for (const [index, el] of elements.entries()) {
@@ -403,45 +413,17 @@ def _login_area(page: Page) -> Locator | None:
     return gated_area
 
 
-# 识别与复选框直接关联的名称或独占一行的说明。完整文案必须只包含登录协议及同意措辞。
-_AGREEMENT_STATE = r"""box => {
-    if (!box.isConnected || box.checked || box.getAttribute('aria-checked') === 'true') return 'skip';
-    const visible = node => node && node.checkVisibility() && node.getClientRects().length;
-    const labels = Array.from(box.labels || []).filter(visible);
-    const names = (box.getAttribute('aria-labelledby') || '').split(/\s+/).map(id => document.getElementById(id));
-    const texts = [box.getAttribute('aria-label'), ...names.filter(Boolean).map(el => el.innerText),
-                   ...labels.map(el => el.innerText), box.innerText].filter(Boolean);
-    // 页面也可能将协议链接与复选框并排放在独立容器中。遇到另一选项或输入框即停止扩大范围。
-    let node = box.parentElement;
-    for (let depth = 0; node && depth < 4; depth++, node = node.parentElement) {
-        if (node.matches('form,main,body') ||
-            node.querySelectorAll('input,button,[role=button],[role=checkbox]:not(:has(input[type=checkbox]))').length !== 1) break;
-        if (visible(node) && node.innerText.trim()) texts.push(node.innerText);
-    }
-    const text = texts.join(' ').normalize('NFKC').toLowerCase();
-    const terms = /用户协议|用户服务协议|服务协议|(?:用户|服务|使用)条款|隐私(?:政策|协议|条款)|terms (?:of (?:use|service)|and conditions)|privacy policy/g;
-    if (!terms.test(text)) return 'skip';
-    const rest = text.replace(terms, '').replace(/登录(?:您的|你的)?(?:帐户|账户|帐号|账号)?即表示(?:您|你)?同意|(?:我|本人)?(?:已|已经)?(?:仔细)?阅读|我同意|本人同意|已同意|同意|接受|遵守|以及|并|且|和|及|与|的/g, '')
-        .replace(/\b(?:i|have|read|understand|acknowledge|agree|accept|to|the|our|and)\b/g, '')
-        .replace(/[\s《》【】()「」〈〉“”"'。、，,.:：*&/]+/g, '');
-    if (!visible(box) && !labels.length || box.closest('[hidden],[inert]')) return 'skip';
-    if (rest) return 'mixed';
-    if (box.matches(':disabled,[aria-disabled=true]') || box.closest('a,button:not([type=button])')) return 'unavailable';
-    return 'pending';
-}"""
-
-
 def check_login_agreements(page: Page, *, click: bool = True) -> bool:
     """只在指定登录区域勾选普通协议；检查模式返回是否有待勾项，不操作网页。"""
     area = _login_area(page)
     if area is None:
         return False
-    if area.get_by_role("button", name=_OTHER_ACCOUNT_ACTION).count() and not _login_buttons(area).count():
+    if area.get_by_role("button", name=OTHER_ACCOUNT).count() and not _login_buttons(area).count():
         return False
     boxes = area.locator(_CHECKBOX)
     pending = []
     for box in boxes.element_handles():
-        state = box.evaluate(_AGREEMENT_STATE)
+        state = box.evaluate(AGREEMENT_STATE)
         if state == "mixed":
             raise PageFailure("unsupported_login", "登录勾选项还包含普通协议以外的内容，无法单独同意登录条款。")
         if state == "unavailable":
@@ -452,14 +434,14 @@ def check_login_agreements(page: Page, *, click: bool = True) -> bool:
         return bool(pending)
     original = page.url
     for box in pending:
-        if box.evaluate(_AGREEMENT_STATE) != "pending" or page.url != original:
+        if box.evaluate(AGREEMENT_STATE) != "pending" or page.url != original:
             raise PageFailure("unsupported_login", "勾选协议时登录页面发生变化，已停止自动登录。")
         try:
             # 使用浏览器的可操作性检查和选中状态核对，避免点击遮挡控件或打开协议链接。
             box.check(timeout=1500)
         except Error:
             raise PageFailure("unsupported_login", "页面没有确认登录协议已勾选，已停止自动登录。") from None
-    if page.url != original or any(box.evaluate(_AGREEMENT_STATE) != "skip" for box in boxes.element_handles()):
+    if page.url != original or any(box.evaluate(AGREEMENT_STATE) != "skip" for box in boxes.element_handles()):
         raise PageFailure("unsupported_login", "页面没有确认登录协议已勾选，已停止自动登录。")
     return False
 
@@ -508,9 +490,13 @@ def login_controls(page: Page, *, include_hidden_submit: bool = False) -> tuple[
     if not submit.count() and area.evaluate("el => el.tagName === 'FORM' && el.method === 'post'"):
         # 原生提交钮可使用站点自己的动作名。注册、重设或改密控件不视为登录。
         submit = area.locator(LOGIN_SUBMIT)
-        if area.get_by_role("button", name=_OTHER_ACCOUNT_ACTION).count():
+        if area.get_by_role("button", name=OTHER_ACCOUNT).count():
             return None
     if submit.count() != 1 or submit.evaluate("el => !!el.closest('a,[role=link]') || el.type === 'reset'"):
+        return None
+    name = submit.evaluate("""el => [el.getAttribute('aria-label'), el.innerText, el.title,
+        el.tagName === 'INPUT' ? el.value : ''].filter(Boolean).join(' ')""")
+    if unsafe_login_label(labels(name)):
         return None
     return account, password, submit
 
@@ -542,6 +528,8 @@ def login_form_action(page: Page, *, include_hidden_submit: bool = False) -> str
         same_origin = _origin(observed["action"]) == _origin(page.url)
     except (ValueError, TypeError):
         same_origin = False
+    if write_target(observed["action"]):
+        raise PageFailure("unsupported_login", "提交地址包含写操作，已停止自动登录。")
     if not same_origin or observed["target"].lower() not in {"", "_self"}:
         raise PageFailure("out_of_scope", "登录按钮指向其他站点或窗口，已停止自动登录。")
     return canonical_entry(observed["action"]) if observed["post"] else None

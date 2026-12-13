@@ -32,6 +32,7 @@ def test_private_endpoint_does_not_create_or_upgrade(tmp_path):
     path = tmp_path / "未建目录" / "atlas.sqlite3"
     run = "91ecc3d9-52ac-4593-b81d-63c69698be85"
     assert request(path, "pending") == {"run": None}
+    assert request(path, "receivers") == {"receivers": []}
     assert request(path, "card", run) == {"status": "closed"}
     assert "运行库尚未就绪" in request(path, "submit", run)["reason"]
     assert not path.parent.exists()

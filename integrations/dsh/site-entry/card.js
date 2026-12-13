@@ -7,6 +7,7 @@ const form = document.querySelector('form'), select = field('account'), output =
 const methodOptions = [...document.querySelectorAll('[data-method]')]
 const names = {password:'密码登录',verification_code:'验证码登录'}
 let card, method, quick = false, sending = false
+let expiryTimer
 // 把实际卡片高度回传给当前会话，内容展开时无需固定空白区。
 new ResizeObserver(() => {
   const height = Math.ceil(document.querySelector('main').getBoundingClientRect().height) + 8
@@ -64,6 +65,11 @@ function loadAccounts() {
 
 // 每次切换只显示当前方式、身份仍缺的字段；明确方式时不能借“沿用”跳过实际验证。
 function render() {
+  if (card.purpose === 'receiver') {
+    field('once-receiver').disabled = sending
+    field('remember-receiver').disabled = sending
+    return
+  }
   if (card.purpose === 'verification_code') {
     const expired = card.code_error === 'expired'
     const invalid = card.code_error === 'invalid'
@@ -95,7 +101,7 @@ function render() {
   const showSummary = quick || card.selected || (!chooseMethod && method)
   const summary = field('summary')
   summary.hidden = !showSummary
-  const showIdentity = selected && (card.selected || quick)
+  const showIdentity = selected && (card.selected || quick) && !card.edit_identifier
   summary.querySelector('strong').textContent = [
     showIdentity && (selected.alias || '账号 ' + selected.number),
     (!chooseMethod || quick) && names[method],
@@ -103,20 +109,22 @@ function render() {
   summary.querySelector('small').textContent = showIdentity ? selected.label : ''
   summary.querySelector('.option-icon').hidden = !showIdentity
   summary.querySelector('.reuse-status').hidden = !quick
-  const askName = !quick && Boolean(method || card.identifier_step) && fresh
+  const askName = !quick && Boolean(method || card.identifier_step) && (fresh || card.edit_identifier)
   const askPassword = !quick && method === 'password' && (fresh || (selected && (card.need_password || !selected.has_password)))
   field('name').hidden = !askName
   field('secret').hidden = !askPassword
-  field('alias-field').hidden = !askName || Boolean(card.requested_label)
+  field('alias-field').hidden = !askName || Boolean(card.requested_label) || card.edit_identifier
   field('username').required = askName
   field('password').required = Boolean(askPassword)
   field('name-label').textContent = method === 'verification_code' ? '手机号或邮箱' : '账号'
   field('password-label').textContent = card.retry_password ? '重新输入密码' : '密码'
   field('password').setAttribute('aria-invalid',String(Boolean(card.retry_password)))
-  const note = card.retry_password ? '站点拒绝了上次的密码，请为当前账号重新填写。'
+  field('username').setAttribute('aria-invalid',String(Boolean(card.identifier_error)))
+  const note = card.identifier_error ? '请核对站点提示并更正账号。更换账号需重新确认凭据。'
+    : card.retry_password ? '登录未通过，请核对本次登录信息。'
     : card.confirm_origin ? '登录页面已切换，请确认允许在上方地址使用所选身份。'
     : card.unavailable_method ? '当前页面没有显示' + (names[card.unavailable_method] || '指定方式') + '，可改用下列方式。' : ''
-  showNote(note,card.retry_password ? 'error' : card.confirm_origin ? 'warning' : 'info')
+  showNote(note,card.retry_password || card.identifier_error ? 'error' : card.confirm_origin ? 'warning' : 'info')
   field('change-choice').hidden = !quick
   field('login-submit').textContent = quick ? '沿用并登录' : card.unavailable_method && method ? '改用' + names[method]
     : card.confirm_origin ? '确认此登录页面' : card.identifier_step ? '继续'
@@ -124,8 +132,50 @@ function render() {
   field('login-submit').disabled = sending || (!method && !card.identifier_step) || select.value === 'choose'
 }
 
+// 接收方只从本机运行的真实请求取得。卡片没有可修改站点或者用途的字段。
+function receiverCard() {
+  const issue = card.use === 'issue'
+  showTarget({site:card.site_name,environment:card.environment,host:'',account:issue ? '发送验证码' : names[card.method] || '登录'})
+  field('emblem').dataset.icon = 'receiver'
+  field('title').textContent = issue ? '允许这个地址发送验证码吗？' : '允许向这个地址提交登录信息吗？'
+  field('receiver-source').textContent = card.source
+  field('receiver-target').textContent = card.target
+  field('receiver-impact').textContent = issue
+    ? '将向接收方提交手机号或邮箱，请求发送验证码。'
+    : '将向接收方提交' + (card.method === 'verification_code' ? '登录账号和验证码' : '登录账号和密码') + '。请先确认这是该站点使用的登录服务。'
+  field('receiver-note').textContent = '选择「记住并允许」后，本机在此环境使用该地址' + (issue ? '发码' : '登录') + '时不再询问。'
+  field('skip').textContent = '拒绝'
+  field('remember-receiver').textContent = '记住并允许'
+  field('once-receiver').textContent = '仅允许本次'
+  if (card.changed) showNote('接收方已变更，之前的授权不适用于这个地址。','warning')
+  field('skip').focus()
+}
+
+
+// 使用服务端给出的实际截止时间。后台标签可能暂停计时，提交时还要再次检查。
+function expire(reason) {
+  clearTimeout(expiryTimer)
+  if (card?.purpose === 'receiver') {
+    card.expired = true
+    field('remember-receiver').hidden = true
+    field('once-receiver').textContent = '重新检查页面'
+    field('skip').textContent = '结束本次'
+    field('receiver-impact').textContent = ''
+    field('receiver-note').textContent = ''
+    field('title').textContent = '原请求已失效'
+    showStatus(reason || '原请求未放行，不会自动重发。','warning')
+    return
+  }
+  card = null
+  form.reset()
+  for (const id of ['methods','choices','summary','name','secret','alias-field','code-field','actions']) field(id).hidden = true
+  showNote('')
+  showStatus(reason || '探索时间已到，未接收输入。可在对话中继续探索，已有发现会保留。','warning')
+}
+
 // 获取本机待办的当前版本；卡片显示的目标来自该运行实际观察到的登录页面。
 async function load() {
+  clearTimeout(expiryTimer)
   card = await request('card')
   // 同一运行可以从账号卡切到验证码卡，换卡时清空上一张的私有输入与状态。
   form.reset()
@@ -134,13 +184,25 @@ async function load() {
   showNote('')
   if (card.status !== 'input') {
     field('actions').hidden = true
-    showStatus('此任务已更新。可在对话按运行 ID 查看结果。')
+    showStatus(card.reason || '此任务已更新。可在对话按运行 ID 查看结果。')
     return
   }
-  showStatus('')
+  const receiver = card.purpose === 'receiver'
+  document.querySelector('main').classList.toggle('receiver-card',receiver)
+  for (const id of ['shield','receiver','once-receiver','remember-receiver']) field(id).toggleAttribute('hidden', !receiver)
+  field('private-note').hidden = receiver
+  field('skip').textContent = '取消'
   field('actions').hidden = false
   field('skip').disabled = false
-  field('login-submit').hidden = false
+  field('login-submit').hidden = receiver
+  showStatus('')
+  if (receiver) receiverCard()
+  if (card.deadline_at) {
+    const remaining = Date.parse(card.deadline_at) - Date.now()
+    if (remaining <= 0) return expire()
+    expiryTimer = setTimeout(() => { if (!sending) expire() }, remaining)
+  }
+  if (receiver) return
   field('emblem').dataset.icon = card.purpose === 'verification_code' ? 'otp' : 'lock'
   if (card.purpose === 'verification_code') {
     showTarget({site:card.site_name,environment:card.environment,host:card.url,account:card.account_label})
@@ -159,25 +221,32 @@ async function load() {
   quick = Boolean(!card.selected && !card.explicit_method && !card.new_account && !card.restricted_accounts &&
     !card.unavailable_method && recommended && card.methods.includes(recommended.last_method))
   method = card.fixed_method ?? (quick ? recommended.last_method : card.methods.length === 1 ? card.methods[0] : null)
-  field('username').value = card.requested_username || ''
+  field('username').value = card.edit_identifier ? card.accounts.find(item => item.id === card.selected)?.label || '' : card.requested_username || ''
   field('alias').value = card.requested_label || ''
   field('password').value = ''
   render()
+  if (card.edit_identifier) field('username').focus()
 }
 
 // 本机卡回执只向父窗口发布运行号；丢失确认时以同一 card_id 再取结果。
-async function submit(action) {
+async function submit(action,decision) {
   if (sending || !card?.card_id) return
+  if (decision !== 'review' && action !== 'skip' && card.deadline_at && Date.now() >= Date.parse(card.deadline_at)) return expire()
   const initialFocus = document.activeElement
   const data = {card_id:card.card_id}
-  if (action === 'submit' && card.purpose === 'verification_code') {
+  if (card.purpose === 'receiver') {
+    if (action === 'submit') {
+      if (!decision || card.expired && decision !== 'review') return
+      data.decision = decision
+    }
+  } else if (action === 'submit' && card.purpose === 'verification_code') {
     if (card.code_error === 'expired' || !form.reportValidity()) return
     data.code = field('code').value.trim()
   } else if (action === 'submit') {
     if ((!method && !card.identifier_step) || select.value === 'choose' || !form.reportValidity()) return
     if (method) data.method = method
     data.reuse = quick
-    if (select.value) data.account = select.value
+    if (select.value && !card.edit_identifier) data.account = select.value
     else {
       data.username = field('username').value
       if (field('alias').value.trim()) data.alias = field('alias').value.trim()
@@ -192,7 +261,9 @@ async function submit(action) {
   showStatus(action === 'resend' ? '正在重新获取…' : '正在处理…')
   try {
     const result = await request(action,data)
+    if (result.status === 'expired') return expire(result.reason)
     if (!result.run_id) {
+      if (result.status === 'save_failed') field('remember-receiver').textContent = '重试保存'
       if (result.status === 'stale_card') await load()
       showStatus(result.reason || '本机接收失败，请重试。','error')
       restoreFocus = result.status !== 'stale_card'
@@ -204,6 +275,7 @@ async function submit(action) {
       showStatus(result.reason || '')
       return
     }
+    clearTimeout(expiryTimer)
     card = null
     showStatus(result.reason || '已处理')
     parent.postMessage({type:'atlas-detail-complete',run,resumeBrowser:result.resume_browser === true},location.origin)
@@ -243,4 +315,6 @@ form.onsubmit = event => { event.preventDefault(); submit('submit') }
 field('code').oninput = () => render()
 field('resend-code').onclick = () => submit('resend')
 field('skip').onclick = () => submit('skip')
+field('remember-receiver').onclick = () => submit('submit','remember')
+field('once-receiver').onclick = () => submit('submit',card?.expired ? 'review' : 'once')
 load().catch(() => { showStatus('无法读取本机登录任务，请刷新对话重试。','error') })

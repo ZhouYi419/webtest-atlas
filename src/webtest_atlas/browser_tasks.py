@@ -4,14 +4,21 @@ import hashlib
 import json
 import os
 import re
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 from . import agent_browser as browser
+from . import query_knowledge as knowledge_store
 from .browser import PageFailure
 from .landing import _origin, canonical_entry
 from .site_config import SiteConfigError, _seal, _unseal
 from .store import SiteSelectionError, _owner_exited, _process_stamp, _utc_now
-from .task_accounts import LOGIN_METHODS, code_receipt, identity_for_username, is_contact_label, requested_label, saved_identity, selected_account
+from .task_accounts import LOGIN_METHODS, input_receipt, identity_for_username, is_contact_label, requested_label, saved_identity, selected_account
+
+
+EXPLORATION_STEP_LIMIT = 60
+EXPLORATION_SECONDS = 300
+DISCOVERY_STATUSES = {"verified", "observed", "denied", "pending"}
 
 
 def entry_address(url):
@@ -64,7 +71,8 @@ def deployment_candidates(db, environment, *, deployment_id=None, learned_only=F
         WHERE (e.deployment_id=d.deployment_id OR
                (e.entry_url IS NULL AND (s.site_name IS NOT NULL OR ?) AND d.environment='未指定'))
           AND (? IS NULL OR d.environment=?) AND (? IS NULL OR d.deployment_id=?)
-          AND (NOT ? OR EXISTS(SELECT 1 FROM query_methods m WHERE m.deployment_id=d.deployment_id))
+          AND (NOT ? OR EXISTS(SELECT 1 FROM knowledge_methods m JOIN knowledge_checks c USING(method_id)
+                              WHERE m.deployment_id=d.deployment_id AND c.status='verified'))
         ORDER BY COALESCE(s.site_name,d.entry_url) COLLATE NOCASE,d.environment,d.deployment_id""",
         (learned_only or deployment_id is not None, environment, environment, deployment_id, deployment_id, learned_only)).fetchall()
 
@@ -139,13 +147,6 @@ def locate(store, db, url, site_name, environment, login, *, previous_run_id=Non
     return row, address
 
 
-def load_knowledge(db, deployment, account):
-    """只读该部署的公开方法和选定账号的方法，带回可查证的来源运行。"""
-    rows = db.execute("""SELECT source_run,method,actions,verified_at FROM query_methods WHERE deployment_id=?
-        AND (account_id IS NULL OR account_id=?) ORDER BY verified_at DESC LIMIT 10""", (deployment, account)).fetchall()
-    return [{**dict(row), "actions": json.loads(row["actions"])} for row in rows]
-
-
 def task_row(db, run):
     """读取运行所属的部署和浏览器阶段；外部仅通过脱敏后的工具结果访问它。"""
     row = db.execute("""SELECT t.*,d.environment,d.entry_url FROM browser_tasks t
@@ -153,6 +154,82 @@ def task_row(db, run):
     if not row:
         raise SiteConfigError("找不到这次浏览器任务。")
     return row
+
+
+def exploration_row(db, run):
+    """取本次任务的目标、已计动作和预算，旧运行没有这一行。"""
+    return db.execute("SELECT * FROM exploration_runs WHERE run_id=?", (run,)).fetchone()
+
+
+def exploration_exhausted(state):
+    """展示、受理本机卡和执行动作都按同一运行的真实预算判断。"""
+    return bool(state and state["mode"] == "explore" and (
+        state["step_count"] >= state["step_limit"] or _utc_now() >= state["deadline_at"]
+    ))
+
+
+def exploration_unavailable(state):
+    """卡片、历史和任务控制使用同一份停止与预算判定。"""
+    return bool(state and (state["stop_requested"] or exploration_exhausted(state)))
+
+
+def exploration_reply(db, run, result):
+    """将已落库的探索进度补给本次工具结果，普通业务调用沿用原返回字段。"""
+    progress = knowledge_store.exploration_progress(db, run)
+    if progress is not None:
+        result["exploration"] = progress
+    return result
+
+
+def prior_progress(db, run, account):
+    """给续办任务找回同一身份的原覆盖清单，受保护发现等重新确认身份后再返回。"""
+    state = exploration_row(db, run)
+    previous = state["resume_run_id"] if state else None
+    if previous and task_row(db, previous)["account_id"] == account:
+        return {"run_id": previous, **knowledge_store.exploration_progress(db, previous)}
+    return None
+
+
+def task_goal(goal):
+    """只接受简短的模块或业务目标名称，清除模型传入的引用、邮箱和地址。"""
+    if goal is None:
+        return None
+    if not isinstance(goal, str) or not 1 <= len(goal.strip()) <= 160:
+        raise SiteConfigError("请用最多 160 字指出模块或业务目标，不包含具体记录编号或身份信息。")
+    text = " ".join(goal.split())
+    if re.search(r"https?://|[\w.+-]+@|\bs\d+:e\d+\b|(?<!\d)\d{7,}(?!\d)", text, re.I):
+        raise SiteConfigError("模块或业务目标请省略网址、控件引用和具体记录编号或身份信息。")
+    return text
+
+
+def exploration_limits(mode, max_steps, max_seconds):
+    """普通任务沿用现有运行方式；探索预算有默认值并允许调用方在范围内修改。"""
+    if mode == "task" and max_steps is None and max_seconds is None:
+        return None, None
+    if mode != "explore":
+        raise SiteConfigError("探索预算仅适用于 mode=explore 的任务。")
+    steps = EXPLORATION_STEP_LIMIT if max_steps is None else max_steps
+    seconds = EXPLORATION_SECONDS if max_seconds is None else max_seconds
+    if type(steps) is not int or type(seconds) is not int or not 1 <= steps <= 200 or not 1 <= seconds <= 1800:
+        raise SiteConfigError("探索步数需在 1–200，探索时间需在 1–1800 秒。")
+    return steps, seconds
+
+
+def resume_exploration(store, db, run, *, url, site_name, environment, previous_run_id, deployment_id):
+    """按已绑定的探索记录找回原部署；旧窗口中断时由历史读取保留已落库的发现。"""
+    if url or site_name or previous_run_id or deployment_id:
+        raise SiteConfigError("续查时请只使用原探索运行编号和原环境。")
+    old = task_row(db, run)
+    progress = exploration_row(db, run)
+    owner = db.execute("SELECT * FROM runs WHERE run_id=?", (run,)).fetchone()
+    if not progress or progress["mode"] != "explore" or not old["session_id"]:
+        raise SiteConfigError("找不到此对话已登记的探索运行。")
+    orphans = []
+    if owner["finished_at"] is None and not store._recover_interruption(db, owner, orphans=orphans):
+        raise SiteConfigError("原探索仍在运行，请先查看进度或停止后再续查。")
+    if environment and environment != old["environment"]:
+        raise SiteConfigError("续查环境与原探索不同，请重新指定站点和环境发起探索。")
+    return old, progress["goal"], next(iter(orphans), None)
 
 
 def end_task(store, db, run, status, outcome, reason):
@@ -178,7 +255,13 @@ def render_feedback(observation):
             if state == "timed_out":
                 return f"已操作获取验证码，等了 {seconds} 秒仍未能确定可填写的验证码框。已保留原窗口。可回复“继续”等待，或回复“结束等待”。"
             return f"已操作获取验证码，正在原表单等候可填写的验证码框（{seconds} 秒）。请用 observe 继续。"
+        if render.get("signal") == "action_pending":
+            if state == "timed_out":
+                return f"本次操作等了 {seconds} 秒仍未完成。原窗口已保留，可继续等待或结束等待。"
+            return "本次操作仍在处理。请用 observe 等待原结果，不能重复提交或引用旧内容。"
         seen = "当前仅见加载提示" if render.get("signal") == "loading_indicator" else "尚未看到可操作控件或可读正文"
+        if render.get("signal") == "main_pending":
+            seen = "主内容还未出现，目前只有页面框架或标题"
         if state == "timed_out":
             return f"等待页面已达 {seconds} 秒，{seen}。已保留原窗口。可回复“继续”等待，或回复“结束等待”。"
         return f"等待页面 {seconds} 秒，{seen}。请用 observe 继续在原窗口等待。"
@@ -190,6 +273,11 @@ def render_feedback(observation):
 def save_render_progress(store, db, run, observation, paused):
     """把可继续的加载状态与等待实耗一起写进运行历史，公开读取保留原有运行类型。"""
     feedback = render_feedback(observation)
+    if recovery := observation.get("tab_recovery"):
+        notice = {"rejected": "未切换到不可用或其他来源的标签，已保留原页面。",
+                  "restored": "原标签已关闭或来源改变，已找回本次任务的业务页面。",
+                  "preserved": "已保留找回的业务页面，没有重开登录入口。"}[recovery]
+        feedback = notice + (feedback or "请依据这次观察继续原任务。")
     status = db.execute("""UPDATE runs SET status=CASE WHEN ? AND kind='login' THEN 'waiting' ELSE 'running' END,
         reason=? WHERE run_id=? RETURNING status""", (paused, feedback or "正在依据当前页面继续执行。", run)).fetchone()[0]
     if feedback:
@@ -199,8 +287,13 @@ def save_render_progress(store, db, run, observation, paused):
 
 def start_task(store, url=None, site_name=None, environment=None, login=False, new_account=False, account_number=None,
                *, login_method=None, previous_run_id=None, account_label=None, account_ref=None,
-               deployment_id=None, all_sites=False, site_names=None):
-    """每个用户任务打开独立浏览器；只为已确定的身份恢复已验证的会话。"""
+               deployment_id=None, all_sites=False, site_names=None, mode="task", goal=None,
+               max_steps=None, max_seconds=None, resume_run_id=None):
+    """为选定部署建立任务和探索预算，打开独立浏览器并按业务目标读取知识。"""
+    step_limit, seconds = exploration_limits(mode, max_steps, max_seconds)
+    goal = task_goal(goal)
+    if resume_run_id is not None and (mode != "explore" or all_sites):
+        raise SiteConfigError("只可按单次探索的运行编号续查。")
     if login_method is not None and (login_method not in LOGIN_METHODS or not login):
         raise SiteConfigError("请为明确的登录请求指定密码或验证码方式。")
     if account_label is not None and (not isinstance(account_label, str) or not 1 <= len(account_label.strip()) <= 200
@@ -209,6 +302,17 @@ def start_task(store, url=None, site_name=None, environment=None, login=False, n
     if account_ref is not None and (account_label is not None or account_number is not None or new_account):
         raise SiteConfigError("请只指定一个账号。")
     label = account_label.strip() if account_label else None
+    if resume_run_id and (account_ref is not None or account_label is not None or account_number is not None or new_account):
+        raise SiteConfigError("续查沿用原探索的身份范围，不能在启动时指定其他身份。")
+    if resume_run_id and not any((url, site_name, environment, previous_run_id, deployment_id)):
+        # 已到期的待办无需用户先尝试一次已失效的操作。仅收尾已绑定、没有在途动作的原探索。
+        with store._transaction(mode="ro") as db:
+            prior = task_row(db, resume_run_id)
+            expired = (prior["session_id"] and prior["phase"] in {"input", "manual", "active", "ready"}
+                       and exploration_exhausted(exploration_row(db, resume_run_id)))
+        if expired:
+            exploration_end(store, resume_run_id, "exploration_budget")
+    old_task, orphan = None, None
     with store._transaction() as db:
         if site_names is not None and not all_sites:
             raise SiteConfigError("多站点清单需与 all_sites 同时使用。")
@@ -225,18 +329,43 @@ def start_task(store, url=None, site_name=None, environment=None, login=False, n
                 missing = [name for name in site_names if name.casefold() not in by_name]
             return {"status": "site_targets", "targets": public_targets(rows), "missing_sites": missing,
                     "reason": "依次按 deployment_id 发起各站的原任务，分别核实结果。未登记的站点列入单独的阻塞项。"}
+        if resume_run_id is not None:
+            old_task, old_goal, orphan = resume_exploration(
+                store, db, resume_run_id, url=url, site_name=site_name, environment=environment,
+                previous_run_id=previous_run_id, deployment_id=deployment_id,
+            )
+            # runs.kind 在结案后描述结果。用原任务已选或指定的方式续查，不由模型复述的参数增加授权。
+            original_method = old_task["selected_method"] or old_task["requested_method"]
+            if (login and not original_method) or (login_method and login_method != original_method):
+                raise SiteConfigError("续查不能改变原登录要求。请只传 mode=explore 和原 resume_run_id。")
+            login = bool(original_method and not old_task["authenticated"])
+            login_method = original_method if login else None
+            goal = goal or old_goal
+            previous_run_id = resume_run_id
         deployment, address = locate(store, db, url, site_name, environment, login, previous_run_id=previous_run_id,
                                      deployment_id=deployment_id)
         dep = deployment["deployment_id"]
+        if old_task and dep != old_task["deployment_id"]:
+            raise SiteConfigError("原探索的部署已更新，请明确指定当前部署并重新探索。")
         registered = db.execute("SELECT site_name FROM site_entries WHERE deployment_id=?", (dep,)).fetchone()
         supplied = None
         if account_ref is not None:
             label, supplied = claim_identity(db, account_ref, deployment, address, login_method)
             if supplied:
                 login_method = "password"
+        old_account = old_task["account_id"] if old_task else None
+        if old_account and not old_task["authenticated"] and not db.execute(
+                "SELECT 1 FROM deployment_accounts WHERE account_id=? AND last_verified IS NOT NULL",
+                (old_account,)).fetchone():
+            # 尚未通过验证的输入不构成可跨运行复用的身份。
+            old_account = None
+        if old_account and not (label or account_number or new_account):
+            account_number = db.execute("SELECT number FROM deployment_accounts WHERE account_id=?", (old_account,)).fetchone()[0]
         account = (identity_for_username(db, dep, label) if supplied else
                    selected_account(db, dep, account_number, new_account, label))
         account_id = account["account_id"] if account else None
+        if old_account and account_id != old_account:
+            raise SiteConfigError("原探索属于之前选择的身份。请用同一账号续查，换账号可重新发起探索。")
         state = None
         # 主动登录先观察本次可选方式。按指定身份执行业务查询时可直接尝试有效会话。
         if not login and not login_method and account and account["session"]:
@@ -248,20 +377,34 @@ def start_task(store, url=None, site_name=None, environment=None, login=False, n
                    (run, dep, account_id, account["revision"] if account else None, account_number, new_account, bool(state),
                     login_method, _seal({"label": label}, run + "/label") if label else None, bool(state),
                     _seal(supplied, run + "/identity") if supplied else None))
-        knowledge = load_knowledge(db, dep, account_id)
+        deadline = (datetime.fromisoformat(_utc_now()) + timedelta(seconds=seconds)).isoformat(timespec="microseconds") if seconds else None
+        host_pid = os.getpid() if mode == "explore" else None
+        db.execute("""INSERT INTO exploration_runs(run_id,mode,goal,step_limit,deadline_at,resume_run_id,host_pid,host_stamp)
+                      VALUES(?,?,?,?,?,?,?,?)""", (run, mode, goal, step_limit, deadline, resume_run_id,
+                                                  host_pid, _process_stamp(host_pid) if host_pid else None))
+        # 旧调用按明确点名的账号读取，目标导向任务在当前会话重新核对受保护页后才返回专属方法。
+        knowledge = knowledge_store.load_methods(db, dep, account_id if mode == "task" and goal is None else None, goal)
+        expectations = knowledge_store.load_expectations(db, dep, None, goal)
     handle = None
     try:
+        if orphan:
+            browser.close_browser(orphan)
         private_values = identity or {}
         secrets = tuple(value for value in (label, private_values.get("username"), private_values.get("password")) if value)
-        handle, observation = browser.start_browser(address, storage_state=state, secrets=secrets, login_method=login_method)
+        handle, observation = browser.start_browser(address, storage_state=state, secrets=secrets, login_method=login_method,
+                                                    **({"explore": True} if mode == "explore" else {}))
         paused = observation.get("render", {}).get("state") == "timed_out"
         with store._transaction() as db:
-            db.execute("UPDATE browser_tasks SET phase=?, handle=?, observation=? WHERE run_id=?",
+            db.execute("UPDATE browser_tasks SET phase=?,handle=?,observation=? WHERE run_id=?",
                        ("manual" if paused else "active", _seal(handle, run + "/browser"), _seal(observation, run + "/page"), run))
             db.execute("UPDATE runs SET owner_pid=?,owner_stamp=? WHERE run_id=?",
                        (handle["pid"], _process_stamp(handle["pid"]), run))
             store._step(db, run, "read", "已打开入口" + ("，已读取所选范围内验证过的查询方法。" if knowledge else "。"), _utc_now())
+            if resume_run_id:
+                store._step(db, run, "read", "已从既有探索续查，重新打开站点：" + resume_run_id, _utc_now())
             status, feedback = save_render_progress(store, db, run, observation, paused)
+            progress = knowledge_store.exploration_progress(db, run)
+            resumed = prior_progress(db, run, None)
     except Exception as exc:
         if handle:
             browser.close_browser(handle)
@@ -282,7 +425,13 @@ def start_task(store, url=None, site_name=None, environment=None, login=False, n
         result["waiting_for_render"] = True
     if feedback:
         result["reason"] = feedback
-    return result
+    if progress is not None:
+        result["exploration"] = progress
+    if resumed:
+        result["resumed_from"] = resumed
+    if expectations:
+        result["expectations"] = expectations
+    return pending_stop(store, run) or result
 
 
 def claim_action(store, run, *, resend_code=False):
@@ -292,7 +441,7 @@ def claim_action(store, run, *, resend_code=False):
         if row["phase"] == "acting" and _owner_exited(row["actor_pid"], row["actor_stamp"]):
             previous = _unseal(row["private_fields"], run + "/fields") if row["private_fields"] else {}
             if previous.get("purpose") == "verification_code" and previous["card_id"] == row["claim_token"]:
-                code_receipt(store, db, run, previous, "reobserve")
+                input_receipt(store, db, run, previous, "reobserve")
             else:
                 db.execute("UPDATE browser_tasks SET phase='active',private_fields=NULL WHERE run_id=?", (run,))
             row = task_row(db, run)
@@ -310,34 +459,73 @@ def claim_action(store, run, *, resend_code=False):
         return row, _unseal(row["handle"], run + "/browser")
 
 
-def visible_evidence(observation, evidence, *, include_title=True):
-    """分别核对同一页面上的可见片段，编号、状态和回执可以位于不同控件或行。"""
+def visible_evidence(observation, evidence):
+    """核对可见正文。详情可跨控件，列表里的编号和状态必须有共同的记录。"""
     fragments = evidence if isinstance(evidence, list) else (evidence or "").splitlines()
     parts = [" ".join(part.split()) for part in fragments if isinstance(part, str) and part.strip()]
-    if not parts or sum(map(len, parts)) > 1500:
+    if not parts or len(parts) != len(fragments) or sum(map(len, parts)) > 1500:
         raise SiteConfigError("请引用当前页面中的编号、状态或提示等可见文字。不同位置分别放进字符串数组。")
-    lines = []
+    if observation.get("action_pending") or observation.get("render", {}).get("state") in {"loading", "timed_out"}:
+        raise SiteConfigError("当前操作仍在等待结果，请继续观察原页面。")
+    lines, records = [], []
+    row_indent = None
     for line in (observation.get("snapshot") or "").splitlines():
+        # 沿可访问性树的缩进关联记录，不能把相邻行的两个字段拼成一条结果。
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if row_indent is not None and indent <= row_indent:
+            row_indent = None
+        role = stripped.removeprefix("- ").partition(" ")[0].rstrip(":")
+        if role in {"row", "listitem", "treeitem"}:
+            row_indent = indent
+            records.append([])
         # 去掉控件引用等观察工具元信息；它们不构成业务证据。
         line = re.sub(r"\s*\[(?:ref=|level=|cursor=)[^\]]+\]", "", line)
         line = re.sub(r'^\s*- [\w-]+(?:\s+|:\s*|$)', "", line)
         content = line.strip().strip('"').strip()
         if content:
             lines.append(" ".join(content.split()))
-    if include_title:
-        lines.insert(0, observation.get("title", ""))
-    http_status = observation.get("render", {}).get("http_status")
-    if isinstance(http_status, int) and 400 <= http_status <= 599:
-        lines.append(f"HTTP {http_status}")
-    page_text = "\n".join(lines)
-    joined = " ".join(page_text.split())
+            if row_indent is not None:
+                records[-1].append(lines[-1])
+    render = observation.get("render", {})
+    status = render.get("http_status")
+    if render.get("signal") == "http_error" and isinstance(status, int) and 400 <= status <= 599:
+        lines.append(f"HTTP {status}")
+    joined = " ".join(lines)
     if not all(part in joined for part in parts):
         examples = " / ".join(lines[-3:])[:200]
         raise SiteConfigError("有片段与当前页面不符。不同节点分别引用，例如：" + examples)
+    if len(records) > 1:
+        texts = [" ".join(record) for record in records]
+        fields = [part for part in parts if any(part in text for text in texts)]
+        if fields and not any(all(part in text for part in fields) for text in texts):
+            raise SiteConfigError("编号与状态不在同一条记录中，请进入目标详情或引用同一行。")
+        for part in parts:
+            if any(part in text for text in texts):
+                continue
+            if any(part in " ".join(pair) and part not in pair[0] and part not in pair[1]
+                   for pair in zip(texts, texts[1:])):
+                raise SiteConfigError("证据跨越了不同记录，请核对目标所在行。")
     return " · ".join(parts)
 
 
-def choose_login(store, row, handle, environment, *, username_ref=None, password_ref=None, retry=False, method_refs=None):
+def live_observation(row, handle):
+    """在原标签重读相同快照分段。若任务上下文已经改变，先把新现场交还给调用者。"""
+    previous = _unseal(row["observation"], row["run_id"] + "/page") if row["observation"] else {}
+    offset = previous.get("offset")
+    current = browser.browser_action(handle, "observe", **({"value": str(offset)} if offset else {}))
+    changed = any(previous.get(key) is not None and previous.get(key) != current.get(key)
+                  for key in ("tab", "navigation_key"))
+    waiting = current.get("render", {}).get("state") in {"loading", "timed_out"}
+    return current, bool(changed or waiting or current.get("action_pending") or current.get("tab_recovery"))
+
+
+def result_actions(actions):
+    """仅保留能实际打开业务结果的步骤。重开受保护详情也是一次真实导航。"""
+    return [item for item in actions if item.get("action") in {"click", "press", "select", "set_slider", "reopen_entry"}]
+
+
+def choose_login(store, row, handle, environment, *, username_ref=None, password_ref=None, retry=False, method_refs=None, correct_account=False):
     """以真实页面提供的方式和已点名身份决定能否直接继续，缺项只用一张当前运行的私有卡。"""
     run = row["run_id"]
     options = browser.login_options(handle, method_refs=method_refs)
@@ -386,7 +574,16 @@ def choose_login(store, row, handle, environment, *, username_ref=None, password
         same = bool(prior_origin and _origin(prior_origin) == _origin(origin))
         sufficient = identity and (identifier_step or fixed_method == "verification_code" or fixed_method == "password" and identity.get("password"))
         direct = bool(sufficient and same and not retry and not unavailable)
-        card_fields = {**fields, "methods": methods, "fixed_method": fixed_method, "card_id": str(uuid4()), "identifier_step": identifier_step,
+        # 只有尚未取得私有结果的当前登录才可更正账号。已绑定的历史身份和授权不能借重试转移。
+        progress = exploration_row(db, run)
+        editable = bool(retry and username_ref and account and not account["last_verified"] and not row["authenticated"]
+                        and not row["restored"] and not account["session"] and not account["credentials"]
+                        and (correct_account or row["requested_label"]) and not row["account_number"]
+                        and not (progress and (progress["resume_run_id"] or progress["reused_method_id"])))
+        if correct_account and not editable:
+            raise SiteConfigError("该身份已绑定已有任务，不能直接更换。请使用新任务选择其他身份。")
+        card_fields = {**fields, "retry": retry, "methods": methods, "fixed_method": fixed_method, "card_id": str(uuid4()), "identifier_step": identifier_step,
+                       "edit_identifier": editable, "identifier_error": correct_account,
                        "field_method": active_method or (methods[0] if len(methods) == 1 else None),
                        "unavailable_method": unavailable, "confirm_origin": bool(account and not same),
                        "try_session": bool(direct and not row["requested_method"] and not row["selected_method"]
@@ -411,7 +608,12 @@ def choose_login(store, row, handle, environment, *, username_ref=None, password
 
 def confirm_identity(store, row, handle, observation, evidence):
     """凭页面证据验证身份访问；用账号版本防止迟到的运行覆盖较新的会话或密码。"""
+    if (observation.get("login_form_active") or observation.get("credential_form_visible")
+            or observation.get("human_verification") or observation.get("otp_input")):
+        raise SiteConfigError("本次填写的表单或验证仍在显示。请在原运行核对登录后的受保护页面，再确认身份。")
     proof = visible_evidence(observation, evidence)
+    if observation.get("render", {}).get("signal") == "http_error" or proof == observation.get("title", "").strip():
+        raise SiteConfigError("页面标题无法证明登录成功，请引用受保护内容中的实际字段或身份信息。")
     if not row["account_id"] or not row["used_identity"]:
         raise SiteConfigError("请先在当前任务使用已选身份，再核对登录后的页面。")
     state = browser.export_state(handle)
@@ -429,6 +631,9 @@ def confirm_identity(store, row, handle, observation, evidence):
                        (credentials, _seal(state, account + "/session"), alias, row["executed_method"], _utc_now(), run,
                         account, row["revision"]))
         db.execute("UPDATE browser_tasks SET authenticated=1 WHERE run_id=?", (run,))
+        if not row["authenticated"]:
+            # 第一次核对身份之后才开始收集业务操作步骤，避免把登录按钮写进查询方法。
+            db.execute("UPDATE exploration_runs SET action_start=? WHERE run_id=?", (len(json.loads(row["actions"])), run))
         store._step(db, run, "read", "已核对受保护页面：" + proof, _utc_now())
 
 
@@ -464,14 +669,17 @@ def prepare_code_card(row, handle, refs, observation, evidence=None):
             "can_resend": can_resend, "digits": len(refs) if len(refs) > 1 else None}
 
 
-def open_code_card(store, db, run, fields):
-    """在当前事务中登记等码及卡片，使发码动作、运行状态和同一对话的私有卡同时可见。"""
-    reason = "请在当前对话的本机卡填写验证码，Atlas 将继续处理登录。"
+def open_input_card(store, db, run, fields):
+    """浏览器暂停后，私有卡、运行状态及本次等待原因在同一事务中生效。"""
+    receiver = fields["purpose"] == "receiver"
+    reason = ("检测到新接收方，请在当前对话的本机卡确认，原请求尚未发送。" if receiver else
+              "请在当前对话的本机卡填写验证码，Atlas 将继续处理登录。")
     db.execute("""UPDATE browser_tasks SET phase='input',private_fields=?,actor_pid=NULL,actor_stamp=NULL
                WHERE run_id=?""", (_seal(fields, run + "/fields"), run))
     db.execute("UPDATE runs SET kind='login',status='waiting',reason=? WHERE run_id=?", (reason, run))
     store._step(db, run, "waiting", reason, _utc_now())
-    return {"run_id": run, "status": "waiting", "needs_account_input": True, "needs_verification_code": True, "reason": reason}
+    flag = "needs_receiver_confirmation" if receiver else "needs_verification_code"
+    return {"run_id": run, "status": "waiting", "needs_account_input": True, flag: True, "reason": reason}
 
 
 def waiting_input_result(row):
@@ -479,6 +687,8 @@ def waiting_input_result(row):
     fields = _unseal(row["private_fields"], row["run_id"] + "/fields")
     result = {"run_id": row["run_id"], "status": "waiting", "needs_account_input": True,
               "reason": "请在当前对话的本机卡补齐所需输入。"}
+    if fields.get("purpose") == "receiver":
+        result.update(needs_receiver_confirmation=True, reason="请在本机卡确认接收方，不要重复提交。")
     if fields.get("purpose") == "verification_code":
         result.update(needs_verification_code=True, reason="验证码卡已打开，请在当前对话的本机卡输入收到的验证码。")
     return result
@@ -491,14 +701,43 @@ def request_code(store, row, handle, refs, evidence=None, *, observation=None):
         observation = _unseal(row["observation"], run + "/page")
     fields = prepare_code_card(row, handle, refs, observation, evidence)
     with store._transaction() as db:
-        return open_code_card(store, db, run, fields)
+        return open_input_card(store, db, run, fields)
+
+
+def login_transport_feedback(transport):
+    """解释点击之后真正看到的网络事实，不能据候选请求、占位符或原表单断定密码错误。"""
+    state = transport["state"]
+    if state == "response":
+        return f"提交期间观察到同一页面的 POST 返回 HTTP {transport['http_status']}，仍需核对页面结果。"
+    if state == "multiple":
+        blocked = "其中有请求被 Atlas 拦截。" if transport["blocked"] else ""
+        return "提交期间有多个候选请求，无法确认哪条用于登录。" + blocked
+    return {
+        "blocked_origin": "Atlas 拦截了未登记的认证接收方，该 POST 未送达。请在本机核对本部署的来源和用途。",
+        "blocked_redirect": "接收方要求通过重定向重发 POST。首跳可能已生效，Atlas 未转发，请先核对页面。",
+        "blocked_write": "Atlas 拦截了目标可能改变业务数据的 POST，该请求未送达。",
+        "blocked_private_url": "Atlas 阻止把私密信息写入网址，已停止该导航。",
+        "failed": "提交期间的 POST 出现网络错误，未收到 HTTP 响应。",
+        "pending": "等待结束时同页 POST 尚未返回，请在原运行观察页面，不要重复提交。",
+        "not_observed": "本次等待期间未观察到同页 POST，无法确认登录请求是否送达。",
+    }[state]
 
 
 def record_observation(store, row, observation, *, identity_action=None, executed_method=None, restored=False,
                        resend_requested=False):
     """替换本次可验证观察，长期动作只记录控件语义，避免保存输入值与临时引用。"""
     run = row["run_id"]
+    if fields := observation.get("receiver_request"):
+        if not row["session_id"] or row["login_origin"] != fields["source"]:
+            raise SiteConfigError("缺少原对话或登录来源已改变，原请求未发送。")
+        with store._transaction() as db:
+            return open_input_card(store, db, run, fields)
     performed = observation.get("performed") or {}
+    transport = observation.get("login_transport") or observation.get("code_transport")
+    submission = login_transport_feedback(transport) if transport else None
+    if submission and observation.get("blocked_receiver"):
+        purpose = "发码" if observation.get("code_transport") else "登录"
+        submission += f" {purpose}接收方 {observation['blocked_receiver']}"
     otp = {} if observation.get("human_verification") or resend_requested else observation.get("otp_input", {})
     fields = None
     if otp.get("state") == "ready":
@@ -518,10 +757,22 @@ def record_observation(store, row, observation, *, identity_action=None, execute
     deferred = resend_requested and render.get("state") in {"loading", "timed_out"}
     with store._transaction() as db:
         actions = json.loads(row["actions"])
-        if performed and performed.get("action") in {"click", "fill", "press", "select", "select_tab", "back", "scroll", "resend_code", "set_slider"}:
+        if performed and performed.get("action") in {"hover", "click", "fill", "press", "select", "select_tab", "back", "scroll",
+                                                     "submit_login", "send_code", "resend_code", "set_slider", "reopen_entry"}:
             semantic = {key: str(performed.get(key, ""))[:180] for key in ("action", "role", "name")}
-            actions.append(semantic)
-            store._step(db, run, "read", " · ".join(v for v in semantic.values() if v), _utc_now())
+            detail = " · ".join(v for v in semantic.values() if v)
+            network = observation.get("action_network", {})
+            if submission:
+                # 不将认证接口路径写入长期步骤或视为业务查询证据。
+                detail += " · " + submission
+                network = {}
+            elif network.get("request_state") == "verified":
+                request = network["requests"][0]
+                detail += f" · 请求 {request['method']} {request['path_template']} · HTTP {request['status']}"
+            elif network.get("request_state") == "pending":
+                detail += " · 请求对应关系待核实"
+            store._step(db, run, "read", detail, _utc_now())
+            actions.append({**semantic, **network})
         db.execute("""UPDATE browser_tasks SET phase=?,observation=?,actions=?,actor_pid=NULL,
                    used_identity=CASE WHEN ? THEN 1 ELSE used_identity END,
                    actor_stamp=NULL,private_fields=?,executed_method=COALESCE(?,executed_method),
@@ -529,13 +780,17 @@ def record_observation(store, row, observation, *, identity_action=None, execute
                    ("manual" if paused else "active", _seal(observation, run + "/page"), json.dumps(actions, ensure_ascii=False), bool(identity_action),
                     row["private_fields"] if deferred else None, executed_method, bool(identity_action), restored, run))
         if fields:
-            return open_code_card(store, db, run, fields)
+            return open_input_card(store, db, run, fields)
         status, feedback = save_render_progress(store, db, run, observation, paused)
         if otp.get("state") == "send_error":
             feedback = "页面提示“" + otp.get("reason", "获取验证码失败") + "”。请依据当前表单提示继续。"
             db.execute("UPDATE runs SET reason=? WHERE run_id=?", (feedback, run))
             store._step(db, run, "read", feedback, _utc_now())
-        knowledge = load_knowledge(db, row["deployment_id"], row["account_id"]) if identity_action else None
+        task = exploration_row(db, run)
+        goal = task["goal"] if task else None
+        legacy = not task or task["mode"] == "task" and goal is None
+        account = row["account_id"] if row["authenticated"] or legacy else None
+        knowledge = knowledge_store.load_methods(db, row["deployment_id"], account, goal) if identity_action else None
     result = {"run_id": run, "status": status, "observation": observation}
     if observation.get("human_verification"):
         result["needs_human_verification"] = True
@@ -545,6 +800,8 @@ def record_observation(store, row, observation, *, identity_action=None, execute
         result.update(knowledge=knowledge, reason=identity_action)
     if feedback:
         result["reason"] = feedback if not identity_action else identity_action + feedback
+    if submission and observation.get("login_form_active") and not result.get("reason"):
+        result["reason"] = submission + " 仍在原表单，不能据此认定账号或密码错误。"
     if resend_requested and not deferred:
         result.update(code_resend_requested=True, reason="用户已在本机卡请求重发。请核对当前发码控件，用 resend_code 重发一次。")
     return result
@@ -584,9 +841,209 @@ def handle_render_wait(store, row, handle, action):
     return result
 
 
+def exploration_end(store, run, outcome):
+    """结束探索并关闭窗口。停止遇到已在执行的动作时只登记停止请求，由该动作收尾。"""
+    reasons = {"explored": "已结束探索，发现和证据可按原运行编号查看。",
+               "exploration_budget": "探索已达到步数或时间预算，已有发现和证据已保留。",
+               "exploration_stopped": "已停止探索，已有发现和证据已保留。"}
+    handle = None
+    with store._transaction() as db:
+        row = task_row(db, run)
+        state = exploration_row(db, run)
+        if not state or state["mode"] != "explore":
+            raise SiteConfigError("这次运行没有启用探索。")
+        if row["phase"] in {"acting", "opening"}:
+            if outcome == "exploration_stopped":
+                reason = "已请求停止探索，正在等当前一步结束。"
+                db.execute("UPDATE exploration_runs SET stop_requested=1,stop_reason=? WHERE run_id=?", (reason, run))
+                return exploration_reply(db, run, {"run_id": run, "status": "running", "reason": reason})
+            raise SiteConfigError("当前一步仍在执行，请等结束后再结案。")
+        if row["phase"] != "done":
+            handle = _unseal(row["handle"], run + "/browser") if row["handle"] else None
+            if state["stop_requested"]:
+                outcome = "exploration_stopped"
+            elif outcome == "explored" and exploration_exhausted(state):
+                outcome = "exploration_budget"
+            if outcome != "explored":
+                db.execute("UPDATE exploration_runs SET stop_reason=? WHERE run_id=?", (reasons[outcome], run))
+            end_task(store, db, run, "read", outcome, reasons[outcome])
+    if handle:
+        browser.close_browser(handle)
+    return store.get(run)
+
+
+def pending_stop(store, run):
+    """动作结束后执行在途停止。最后一步的结果仍能保存，但不能发出无法使用的卡。"""
+    with store._transaction(mode="ro") as db:
+        state = exploration_row(db, run)
+        if not exploration_unavailable(state):
+            return None
+        phase = task_row(db, run)["phase"]
+        if phase in {"acting", "opening", "done"}:
+            return None
+        if state["stop_requested"]:
+            reason = "exploration_stopped"
+        elif phase in {"input", "manual", "ready"} or _utc_now() >= state["deadline_at"]:
+            reason = "exploration_budget"
+        else:
+            return None
+    return exploration_end(store, run, reason)
+
+
+def count_exploration_action(store, row, action, ref, tab):
+    """在浏览器动作前扣减预算，重复导航按页面和控件语义限制；调取进度不会耗用预算。"""
+    run = row["run_id"]
+    with store._transaction() as db:
+        state = exploration_row(db, run)
+        if not state or state["mode"] != "explore":
+            return None
+        if state["stop_requested"]:
+            return "exploration_stopped"
+        if exploration_exhausted(state):
+            return "exploration_budget"
+        observation = _unseal(row["observation"], run + "/page") if row["observation"] else {}
+        visits = json.loads(state["visits"])
+        # 只限制打开同一个页面或固定导航控件，不限制带新条件再次执行已证实的查询按钮。
+        label = next((line.split("[ref=", 1)[0].strip() for line in observation.get("snapshot", "").splitlines()
+                      if ref and "[ref=" + ref + "]" in line), "")
+        if (action in {"back", "reopen_entry", "select_tab"} or action == "click"
+                and label.startswith(("- link ", "- tab ", "- menuitem "))):
+            origin = str(observation.get("navigation_key") or observation.get("title", ""))
+            key = hashlib.sha256(json.dumps((origin, action, label, tab)).encode()).hexdigest()
+            if visits.get(key, 0) >= 2:
+                raise SiteConfigError("这个导航已重复走过两次，请换未覆盖的入口，或结束并查看现有进度。")
+            visits[key] = visits.get(key, 0) + 1
+        db.execute("UPDATE exploration_runs SET step_count=step_count+1,visits=? WHERE run_id=?",
+                   (json.dumps(visits), run))
+        return None
+
+
+def knowledge_proof(store, row, handle, discovery, requested_method_id):
+    """在同一次运行中核对当前页面证据，一并保存方法和可回查的步骤。"""
+    if not isinstance(discovery, dict) or set(discovery) - {"module", "operation", "status", "parameters", "method", "evidence"}:
+        raise SiteConfigError("记录发现时请给出模块、操作、状态及当前页面的证据。")
+    module, operation = task_goal(discovery.get("module")), task_goal(discovery.get("operation"))
+    status = discovery.get("status")
+    parameters = discovery.get("parameters", [])
+    method = discovery.get("method") or ""
+    if (not module or not operation or not isinstance(status, str) or status not in DISCOVERY_STATUSES
+            or not isinstance(method, str) or len(method.strip()) > 800
+            or not isinstance(parameters, list) or len(parameters) > 12 or any(not task_goal(item) for item in parameters)):
+        raise SiteConfigError("请提供简明的模块、操作名称、参数名称及有效的发现状态。")
+    if status == "verified" and not method.strip():
+        raise SiteConfigError("验证完成后请说明可复用的入口、操作和结果读法。")
+    if row["phase"] != "active" or not row["observation"]:
+        raise SiteConfigError("页面仍在等待，请核对结果后再记录发现。")
+    run = row["run_id"]
+    observation, changed = live_observation(row, handle)
+    if changed:
+        return record_observation(store, row, observation)
+    render = observation.get("render", {})
+    if observation.get("human_verification") or observation.get("otp_input"):
+        raise SiteConfigError("页面仍在等待，请核对结果后再记录发现。")
+    if row["account_id"] and not row["authenticated"]:
+        raise SiteConfigError("请从当前页面核对本次所选身份后再保存发现。")
+    if status == "verified" and render.get("signal") == "http_error":
+        raise SiteConfigError("请先核对本次所用身份并读到业务结果，再记录已验证方法。")
+    if status == "verified" and (observation.get("private_fields_visible") or observation.get("login_form_active")):
+        raise SiteConfigError("当前页面仍是登录表单，无法记录为已验证业务方法。")
+    proof = visible_evidence(observation, discovery.get("evidence"))
+    evidence = browser.clean_method(handle, proof)
+    module, operation, method = (browser.clean_method(handle, tag) for tag in (module, operation, method.strip()))
+    parameters = [browser.clean_method(handle, task_goal(parameter)) for parameter in parameters]
+    with store._transaction() as db:
+        state = exploration_row(db, run)
+        source = state["action_start"] if state else 0
+        actions = json.loads(row["actions"])
+        segment = actions[source:]
+        executed = result_actions(segment)
+        if status == "verified" and not executed:
+            raise SiteConfigError("尚未实际执行本次只读操作。登录后直接展示的内容用 observed 记录，不要点击静态文字凑步骤。")
+        # 未指名时按本次模块和操作的唯一键归组，不能让上一个目标接管后续发现。
+        selected_id = requested_method_id
+        if selected_id and (not state or state["reused_method_id"] != selected_id):
+            raise SiteConfigError("请先在本次运行选择该方法，再补充新的验证证据。")
+        if selected_id and status != "verified":
+            raise SiteConfigError("只有重新走通原方法后才更新其验证记录。")
+        current_account = row["account_id"] if row["authenticated"] else None
+        if (selected_id and current_account and not db.execute(
+                "SELECT 1 FROM knowledge_methods WHERE method_id=? AND account_id=?", (selected_id, current_account),
+        ).fetchone()):
+            # 受保护窗口核验只能新增当前身份的记录，保留原公开方法的访问证据。
+            selected_id = None
+        request = executed[-1] if status == "verified" else {}
+        db.execute("UPDATE browser_tasks SET observation=? WHERE run_id=?", (_seal(observation, run + "/page"), run))
+        now = _utc_now()
+        step = store._step(db, run, "read", f"{module} · {operation} · {status}：{evidence}", now)
+        saved = knowledge_store.record_discovery(
+            db, run_id=run, deployment_id=row["deployment_id"], account_id=current_account, module=module, operation=operation,
+            status=status, parameters=parameters, method=method,
+            actions=[{key: item[key] for key in ("action", "role", "name")} for item in segment],
+            proof=evidence, source_step=step, recorded_at=now, method_id=selected_id,
+            requests=request.get("requests", ()), request_state=request.get("request_state", "not_observed"),
+        )
+        if status == "verified":
+            db.execute("UPDATE exploration_runs SET action_start=? WHERE run_id=?", (len(actions), run))
+        return exploration_reply(db, run, {"run_id": run, "status": "running", "discovery_id": saved, "source_step": step,
+                                          "discovery_status": status, "observation": observation})
+
+
+def reuse_method(store, row, method_id):
+    """在执行前登记所选的已验证方法，权限按当前页面已核实的身份计算。"""
+    run = row["run_id"]
+    if row["phase"] != "active" or not row["observation"]:
+        raise SiteConfigError("请先取得当前站点的可用页面，再选用历史方法。")
+    with store._transaction() as db:
+        state = exploration_row(db, run)
+        account = row["account_id"] if row["authenticated"] else None
+        method = knowledge_store.get_method(db, row["deployment_id"], account, method_id)
+        if not state or not method:
+            raise SiteConfigError("当前部署和已核实身份找不到这个已验证方法。请从本次可见的方法中选择。")
+        if state["reused_method_id"] != method_id:
+            db.execute("UPDATE exploration_runs SET reused_method_id=?,action_start=? WHERE run_id=?",
+                       (method_id, len(json.loads(row["actions"])), run))
+            store._step(db, run, "read", f"选用方法 {method_id}，来源运行 {method['source_run']} 步骤 {method['source_step']}。", _utc_now())
+        return exploration_reply(db, run, {"run_id": run, "status": "running", "selected_method": method,
+                                          "observation": _unseal(row["observation"], run + "/page")})
+
+
 def step_task(store, run, action, ref=None, value=None, tab=None, username_ref=None, password_ref=None, environment=None,
-              *, method_refs=None, code_refs=None):
-    """在原浏览器执行一次观察或交互，让模型依据结果选择下一步。"""
+              *, method_refs=None, code_refs=None, discovery=None, method_id=None):
+    """在当前运行串行办理探索控制或浏览器动作，并公开已写入的进度。"""
+    if action not in {"stop_exploration", "finish_exploration"} and (stopped := pending_stop(store, run)):
+        return stopped
+    if action == "finish_exploration":
+        # 模型可能在看到标题时就试图结案。与普通任务一样先解决未完成的加载，真人停止始终有效。
+        with store._transaction(mode="ro") as db:
+            row = task_row(db, run)
+            state = exploration_row(db, run)
+            pending = (row and row["phase"] in {"active", "manual"} and row["observation"] and state
+                       and state["mode"] == "explore" and not state["stop_requested"] and not exploration_exhausted(state)
+                       and _unseal(row["observation"], run + "/page").get("render", {}).get("state") in {"loading", "timed_out"})
+        if pending:
+            return step_task(store, run, "observe")
+        return exploration_end(store, run, "explored")
+    if action == "stop_exploration":
+        return exploration_end(store, run, "exploration_stopped")
+    try:
+        result = _step_task(store, run, action, ref, value, tab, username_ref, password_ref, environment,
+                            method_refs=method_refs, code_refs=code_refs, discovery=discovery, method_id=method_id)
+    except (browser.BrowserTaskError, SiteConfigError):
+        if stopped := pending_stop(store, run):
+            return stopped
+        raise
+    if "exploration_end" in result:
+        return exploration_end(store, run, result["exploration_end"])
+    stopped = pending_stop(store, run)
+    if stopped:
+        return stopped
+    with store._transaction(mode="ro") as db:
+        return exploration_reply(db, run, result)
+
+
+def _step_task(store, run, action, ref, value, tab, username_ref, password_ref, environment, *,
+               method_refs, code_refs, discovery, method_id):
+    """领取一次动作权限并据真实页面执行，最后按是否完成动作恢复原阶段。"""
     row, handle = claim_action(store, run, resend_code=action == "resend_code")
     if handle is None:
         if row["phase"] == "input":
@@ -599,8 +1056,24 @@ def step_task(store, run, action, ref=None, value=None, tab=None, username_ref=N
         pending = handle_render_wait(store, row, handle, action)
         if pending is not None:
             return pending
+        if action == "checkpoint":
+            return knowledge_proof(store, row, handle, discovery, method_id)
+        if action == "use_method":
+            return reuse_method(store, row, method_id)
+        ending = count_exploration_action(store, row, action, ref, tab)
+        if ending:
+            return {"exploration_end": ending}
         if row["phase"] == "ready":
             fields = _unseal(row["private_fields"], run + "/fields")
+            if fields.get("purpose") == "receiver":
+                fallback_phase = "ready"
+                if action != "observe":
+                    raise SiteConfigError("请先用 observe 核对本机确认卡的结果。")
+                decision = fields.pop("receipt")
+                # 只通过私有通道消费这次回执。中途断线时回到观察，不再重送。
+                fallback_phase = "active"
+                observation = browser.call_worker(handle, "resume_receiver", fields=fields, decision=decision)
+                return record_observation(store, row, observation)
             if fields.get("purpose") == "verification_code":
                 fallback_phase = "ready"
                 if action != "observe":
@@ -630,7 +1103,10 @@ def step_task(store, run, action, ref=None, value=None, tab=None, username_ref=N
             if fields.get("field_method") == method and (fields["username_ref"] or fields["password_ref"]):
                 observation = browser.fill_private(handle, username_ref=fields["username_ref"], password_ref=fields["password_ref"],
                                                    username=identity["username"], password=identity.get("password"),
-                                                   expected_origin=row["login_origin"], login_method=method)
+                                                   expected_origin=row["login_origin"], login_method=method,
+                                                   retry=fields.get("retry", False),
+                                                   receiver_scope=(str(store.db_path.with_suffix(".auth.json").resolve()),
+                                                                   row["deployment_id"]), receiver_cards=bool(row["session_id"]))
                 if observation.get("human_verification") and not observation.get("performed"):
                     # 卡片打开后才弹出的验证可能中断填写；保留已选身份，等原页恢复后用新引用续办。
                     return record_observation(store, row, observation)
@@ -644,13 +1120,15 @@ def step_task(store, run, action, ref=None, value=None, tab=None, username_ref=N
             return result
         if action == "choose_login":
             return choose_login(store, row, handle, environment, method_refs=method_refs)
-        if action in {"credentials", "retry_credentials"}:
-            if action == "retry_credentials":
+        if action in {"credentials", "retry_credentials", "correct_account"}:
+            if action != "credentials":
                 visible_evidence(_unseal(row["observation"], run + "/page"), value)
+                if action == "correct_account" and not username_ref:
+                    raise SiteConfigError("请用当前页面的账号框引用更正账号。")
             if not username_ref and not password_ref:
                 raise SiteConfigError("请指明当前可见的账号或密码字段，选择方式时请用 choose_login。")
             return choose_login(store, row, handle, environment, username_ref=username_ref, password_ref=password_ref,
-                                retry=action == "retry_credentials")
+                                retry=action != "credentials", correct_account=action == "correct_account")
         if action == "request_code":
             if ref and code_refs:
                 raise SiteConfigError("单格验证码用 ref，多格用 code_refs，请只提供一组。")
@@ -670,11 +1148,23 @@ def step_task(store, run, action, ref=None, value=None, tab=None, username_ref=N
             result["reason"] = "当前窗口未核实仍需本人操作的验证。请根据这次观察继续原任务。"
             return result
         if action == "confirm_login":
-            observation = browser.browser_action(handle, "observe")
-            if observation.get("render", {}).get("state") in {"loading", "timed_out"}:
+            observation, changed = live_observation(row, handle)
+            if changed:
                 return record_observation(store, row, observation)
             confirm_identity(store, row, handle, observation, value)
             observation.pop("performed", None)
+            with store._transaction(mode="ro") as db:
+                state = exploration_row(db, run)
+                goal = state["goal"] if state else None
+                knowledge = knowledge_store.load_methods(db, row["deployment_id"], row["account_id"], goal)
+                expectations = knowledge_store.load_expectations(db, row["deployment_id"], row["account_id"], goal)
+                resumed = prior_progress(db, run, row["account_id"])
+            result = {**record_observation(store, row, observation), "knowledge": knowledge}
+            if expectations:
+                result["expectations"] = expectations
+            if resumed:
+                result["resumed_from"] = resumed
+            return result
         else:
             observation = browser.browser_action(handle, action, ref=ref, value=value, tab=tab)
         return record_observation(store, row, observation)
@@ -694,6 +1184,8 @@ def finish_task(store, run, outcome, evidence, method=None, auth_evidence=None, 
     if auth_unconfirmed is not None and (not isinstance(auth_unconfirmed, str) or not auth_unconfirmed.strip()
                                          or len(auth_unconfirmed) > 400 or auth_evidence or outcome == "authenticated"):
         raise SiteConfigError("无法核实登录时请单独说明原因，最多 400 字。")
+    if stopped := pending_stop(store, run):
+        return stopped
     row, handle = claim_action(store, run)
     if handle is None:
         if row["phase"] == "input":
@@ -712,10 +1204,8 @@ def finish_task(store, run, outcome, evidence, method=None, auth_evidence=None, 
         if needs_proof and not auth_evidence and not auth_unconfirmed:
             raise SiteConfigError("本次使用了所选身份。请用 confirm_login 核实受保护页面，或传入 auth_evidence 引用当前页面的登录证据。"
                                   "如只能核对业务结果，请在 auth_unconfirmed 说明当前为何无法确认登录。")
-        live_proof = outcome == "blocked" or row["phase"] == "manual" or bool(not row["authenticated"] and (auth_evidence or outcome == "authenticated"))
-        observation = (browser.browser_action(handle, "observe") if live_proof else
-                       _unseal(row["observation"], run + "/page"))
-        if observation.get("render", {}).get("state") in {"loading", "timed_out"}:
+        observation, changed = live_observation(row, handle)
+        if changed:
             return record_observation(store, row, observation)
         if outcome == "blocked":
             title = observation.get("title", "").strip()
@@ -725,12 +1215,14 @@ def finish_task(store, run, outcome, evidence, method=None, auth_evidence=None, 
             try:
                 if title and not has_http_proof and all(isinstance(part, str) and part.strip() == title for part in parts):
                     raise SiteConfigError("页面标题不足以判定任务受阻。")
-                proof = visible_evidence(observation, evidence, include_title=False)
+                proof = visible_evidence(observation, evidence)
             except SiteConfigError as exc:
                 result = record_observation(store, row, observation)
                 result["reason"] = f"{exc} 请依据最新正文、控件或主文档的 HTTP 错误继续。"
                 return result
         else:
+            if outcome in {"found", "empty", "mismatch"} and observation.get("render", {}).get("signal") == "http_error":
+                raise SiteConfigError("当前只有主文档错误，不能作为查询结果。")
             proof = visible_evidence(observation, evidence)
         # 确认仍在验证码表单的错码可在原运行更正，不以密码错误或通用阻塞关闭。
         if (outcome in {"invalid_credentials", "blocked"} and row["used_identity"] and row["login_origin"]
@@ -757,14 +1249,25 @@ def finish_task(store, run, outcome, evidence, method=None, auth_evidence=None, 
         reason = {"found": "查到记录", "empty": "查询无结果", "denied": "当前身份无权访问", "invalid_credentials": "站点拒绝了登录凭据",
                   "mismatch": "实际结果与预期不符", "authenticated": "已进入受保护页面", "blocked": "任务受阻"}[outcome]
         with store._transaction() as db:
-            if method and outcome in {"found", "empty"}:
-                db.execute("""INSERT INTO query_methods(source_run,deployment_id,account_id,method,actions,verified_at)
-                            VALUES(?,?,?,?,?,?)""", (run, row["deployment_id"], row["account_id"], method,
-                                                     row["actions"], _utc_now()))
             detail = reason + "：" + proof
             if auth_unconfirmed:
                 detail += "。登录尚未核实：" + auth_unconfirmed
             end_task(store, db, run, statuses[outcome], outcome, detail)
+            task = exploration_row(db, run)
+            current = task_row(db, run)
+            typed = db.execute("SELECT 1 FROM knowledge_checks WHERE source_run=? AND status='verified'", (run,)).fetchone()
+            segment = json.loads(row["actions"])[task["action_start"] if task else 0:]
+            if (method and outcome in {"found", "empty"} and not typed and result_actions(segment)
+                    and not observation.get("credential_form_visible") and not observation.get("login_form_active")
+                    and not observation.get("human_verification") and not observation.get("otp_input")
+                    and (current["authenticated"] or not current["account_id"])):
+                step = db.execute("SELECT MAX(seq) FROM steps WHERE run_id=?", (run,)).fetchone()[0]
+                goal = task["goal"] if task else None
+                knowledge_store.record_discovery(
+                    db, run_id=run, deployment_id=row["deployment_id"], account_id=current["account_id"], module="",
+                    operation=goal or method, status="verified", parameters=[], method=method, actions=segment,
+                    proof=proof, source_step=step, recorded_at=_utc_now(),
+                )
         run_closed = True
     finally:
         if run_closed:

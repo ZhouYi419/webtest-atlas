@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 
-RUN_STORE_VERSION = 4
+RUN_STORE_VERSION = 5
 
 
 class RunStoreVersionError(sqlite3.DatabaseError):
@@ -125,10 +125,12 @@ class Store:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == RUN_STORE_VERSION:
                 return
-            if version in (2, 3):
+            if version in (2, 3, 4):
                 if version == 2:
                     self._create_browser_tables(db)
-                self._add_login_choices(db)
+                if version < 4:
+                    self._add_login_choices(db)
+                self._add_query_knowledge(db)
                 return
             if version != 0 or db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
                 raise RunStoreVersionError(version)
@@ -204,6 +206,7 @@ class Store:
             )""")
             self._create_browser_tables(db)
             self._add_login_choices(db)
+            self._add_query_knowledge(db)
 
     @staticmethod
     def _create_browser_tables(db: sqlite3.Connection) -> None:
@@ -242,6 +245,14 @@ class Store:
         db.execute("ALTER TABLE browser_tasks ADD COLUMN executed_method TEXT")
         db.execute("ALTER TABLE browser_tasks ADD COLUMN requested_label BLOB")
         db.execute("ALTER TABLE browser_tasks ADD COLUMN restored INTEGER NOT NULL DEFAULT 0")
+
+    @staticmethod
+    def _add_query_knowledge(db: sqlite3.Connection) -> None:
+        """追加方法与来源分开的知识结构，旧方法和关联的运行凭证仍可查回。"""
+        from .query_knowledge import create_tables, migrate_legacy_methods
+
+        create_tables(db)
+        migrate_legacy_methods(db)
         db.execute(f"PRAGMA user_version = {RUN_STORE_VERSION}")
 
     @contextmanager
@@ -346,7 +357,7 @@ class Store:
                                       (entry_url,)).fetchone()
         if known:
             if environment in (None, "未指定", known["environment"]):
-                if current or (environment is None and not site_name):
+                if current or not site_name:
                     return known
                 environment = known["environment"]
             elif known["environment"] != "未指定":
@@ -443,12 +454,13 @@ class Store:
                 self._step(db, run_id, "waiting", detail, now)
 
     @staticmethod
-    def _step(db: sqlite3.Connection, run_id: str, status: str, detail: str, now: str) -> None:
-        """在持有写事务时按运行分配连续序号，让进度与可见证据同步。"""
-        db.execute("""
+    def _step(db: sqlite3.Connection, run_id: str, status: str, detail: str, now: str) -> int:
+        """在写事务中追加连续步骤并返回序号，供知识与用户预期绑定证据。"""
+        return db.execute("""
             INSERT INTO steps (run_id, seq, status, detail, recorded_at)
             SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ? FROM steps WHERE run_id = ?
-        """, (run_id, status, detail, now, run_id))
+            RETURNING seq
+        """, (run_id, status, detail, now, run_id)).fetchone()[0]
 
     @staticmethod
     def _finish(
@@ -477,19 +489,37 @@ class Store:
         with self._transaction() as db:
             self._finish(db, run_id, status, reason, title, marker)
 
-    def _recover_interruption(self, db: sqlite3.Connection, owner: sqlite3.Row) -> bool:
+    def _recover_interruption(self, db: sqlite3.Connection, owner: sqlite3.Row, *, orphans=None) -> bool:
         """在当前事务中核实并结清已中断的运行，保留仍存活进程的记录。"""
-        if not _owner_exited(owner["owner_pid"], owner["owner_stamp"]):
+        run_id = owner["run_id"]
+        exploration = db.execute("SELECT host_pid,host_stamp FROM exploration_runs WHERE run_id=? AND mode='explore'",
+                                 (run_id,)).fetchone()
+        browser_exited = _owner_exited(owner["owner_pid"], owner["owner_stamp"])
+        host_exited = exploration and exploration["host_pid"] and _owner_exited(exploration["host_pid"], exploration["host_stamp"])
+        if not browser_exited and not host_exited:
             return False
         action = "登录" if owner["kind"] == "login" else "读取"
-        self._finish(db, owner["run_id"], "error", f"{action}进程已中断。请重新发起{action}。", None, None)
-        db.execute("UPDATE detail_tasks SET phase='done' WHERE run_id=?", (owner["run_id"],))
+        reason = f"{action}进程已中断。请重新发起{action}。"
+        if exploration:
+            if host_exited and not browser_exited and orphans is not None:
+                # 先保留私有连接，事务提交后再关窗口，避免持有写锁等待浏览器退出。
+                from .site_config import _unseal
+                task = db.execute("SELECT handle FROM browser_tasks WHERE run_id=?", (run_id,)).fetchone()
+                if task and task["handle"]:
+                    orphans.append(_unseal(task["handle"], run_id + "/browser"))
+            db.execute("UPDATE exploration_runs SET stop_reason='interrupted' WHERE run_id=?", (run_id,))
+            reason = "探索进程已中断。已保存当前发现，可从本次记录继续。"
+        self._finish(db, run_id, "error", reason, None, None)
+        db.execute("UPDATE detail_tasks SET phase='done' WHERE run_id=?", (run_id,))
         db.execute("""UPDATE browser_tasks SET phase='done',handle=NULL,identity=NULL,private_fields=NULL,
-                   observation=NULL WHERE run_id=?""", (owner["run_id"],))
+                   observation=NULL,outcome=CASE WHEN ? THEN 'interrupted' ELSE outcome END WHERE run_id=?""",
+                   (bool(exploration), run_id,))
         return True
 
     def get(self, run_id: str) -> dict | None:
         """按 ID 读取结果和有序证据，对已证实的进程中断补记终态。"""
+        from .query_knowledge import exploration_progress
+        orphans = []
         with self._transaction() as db:
             owner = db.execute(
                 "SELECT run_id, kind, status, owner_pid, owner_stamp FROM runs WHERE run_id = ?", (run_id,),
@@ -497,7 +527,7 @@ class Store:
             if owner is None:
                 return None
             if owner["status"] in {"running", "waiting"}:
-                self._recover_interruption(db, owner)
+                self._recover_interruption(db, owner, orphans=orphans)
             row = db.execute(
                 """SELECT r.run_id, r.kind, r.status, r.reason, r.title, r.marker, r.started_at, r.finished_at,
                           d.deployment_id, d.entry_url, d.environment
@@ -513,6 +543,11 @@ class Store:
             ).fetchall()
             task = db.execute("SELECT detail_url, phase, purpose FROM detail_tasks WHERE run_id=?", (run_id,)).fetchone()
             browser = db.execute("SELECT phase,authenticated,outcome FROM browser_tasks WHERE run_id=?", (run_id,)).fetchone()
+            exploration = exploration_progress(db, run_id) if browser else None
+        if orphans:
+            from .agent_browser import close_browser
+            for handle in orphans:
+                close_browser(handle)
         record = dict(row)
         deployment = {key: record.pop(key) for key in ("deployment_id", "entry_url", "environment")}
         if deployment["deployment_id"] is not None:
@@ -524,4 +559,6 @@ class Store:
         if browser:
             record.update(kind="browser_task", needs_account_input=browser["phase"] == "input",
                           authenticated=bool(browser["authenticated"]), outcome=browser["outcome"])
+        if exploration:
+            record["exploration"] = exploration
         return {**record, "steps": [dict(step) for step in steps]}

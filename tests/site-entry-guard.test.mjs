@@ -3,7 +3,7 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { apply } from '../integrations/dsh/site-entry/guard.mjs'
 import { privateCards } from '../integrations/dsh/site-entry/private-host.mjs'
-import { parseAccountCommand } from '../integrations/dsh/site-entry/account-command.mjs'
+import { prepareComposerText } from '../integrations/dsh/site-entry/account-command.mjs'
 
 const site = 'https://public.example/demo'
 
@@ -245,6 +245,23 @@ test('空白会话按环境选站，只接受对应原生卡回执或真人紧�
   assert.equal(named.dispatch(start,{...testScope,site_name:'Aweb'},'context'),undefined)
 })
 
+test('多站指令误走单站接口后能更正，不强制单选或扩大成整个环境', () => {
+  const {event,dispatch,result} = host()
+  const batch = {...testScope,all_sites:true,site_names:['Aweb','Bweb']}
+  event('把 Aweb 和 Bweb 的测试环境值班台都查一下，分别告诉我两个站的交接状态和本次回执，没权限就写原因。')
+  assert.equal(dispatch(start,testScope,'wrong-mode'),undefined)
+  const other = {...knownSites[0],site_name:'Cweb',label:'Cweb',deployment_id:'76f03d8d-17cd-4ea1-b7ef-1347a7d10d3e'}
+  result('wrong-mode',{status:'ambiguous_site',targets:[...knownSites,other]})
+  assert.match(dispatch(ask,question,'pick-one'),/all_sites/u)
+  assert.ok(dispatch(start,{...testScope,all_sites:true},'widen'))
+  assert.ok(dispatch(start,{...batch,site_names:['Aweb','Cweb']},'swap'))
+  assert.ok(dispatch(start,{...batch,mode:'explore'},'change-mode'))
+  assert.equal(dispatch(start,batch,'correct'),undefined)
+  result('correct',{status:'site_targets',targets:knownSites})
+  assert.ok(dispatch(start,{...testScope,deployment_id:other.deployment_id},'unrelated'))
+  assert.equal(dispatch(start,{...testScope,deployment_id:knownSites[0].deployment_id},'first'),undefined)
+})
+
 test('明确多站时按原清单逐个启动，某一站受阻后继续；其他目标、重复和新话题均不继承授权', () => {
   const {event,dispatch,result} = host(() => true)
   const batch = {...testScope,all_sites:true,site_names:['Aweb','Bweb']}
@@ -354,7 +371,7 @@ test('只接受真人点名的账号及方式，普通登录可由本机卡完�
   assert.ok(dispatch(step,{run_id:run,action:'resend_code',ref:'r2'},'first-send'))
   assert.equal(dispatch(step,{run_id:run,action:'wait_for_user'},'wait'),undefined)
   result('wait',{run_id:run,status:'waiting',needs_account_input:true,needs_verification_code:true})
-  for (const words of ['验证码没收到','不要重新获取验证码']) {
+  for (const words of ['验证码没收到','不要重新获取验证码','我只想问一下，重发验证码会收费吗？','验证码没收到，可以重新发送验证码吗？']) {
     event(words)
     assert.ok(dispatch(step,{run_id:run,action:'resend_code',ref:'r2'},'no-resend'))
   }
@@ -363,12 +380,25 @@ test('只接受真人点名的账号及方式，普通登录可由本机卡完�
   assert.ok(dispatch(step,{run_id:run,action:'resend_code',ref:'r2'},'duplicate'))
 })
 
+test('业务里的短信、密码和上次的失败原因不能让模型擅自选择登录方式', () => {
+  const { event,dispatch } = host(() => true, () => ({run_id:run,site_name:'青河',entry_url:site}))
+  for (const words of ['帮我捋一捋短信通知的规则','验证码没收到']) {
+    event(words + ' ' + site)
+    assert.ok(dispatch(start,{url:site,login:true,login_method:'verification_code'},'no-code'))
+  }
+  event('刚输错密码了，麻烦这次换短信验证码')
+  assert.ok(dispatch(start,{previous_run_id:run,login:true,login_method:'password'},'old-password'))
+  event('登录青河，帮我看看密码设置在哪儿')
+  assert.equal(dispatch(start,{site_name:'青河',login:true},'no-method'),undefined)
+  assert.ok(dispatch(start,{site_name:'青河',login:true,login_method:'password'},'guessed-password'))
+})
+
 test('匿名浏览的网页不能触发方式选择或发码，受保护查询可以在原运行补齐信息', () => {
   const {event,dispatch,result} = host(() => true)
   event('只看公开页面 ' + site)
   assert.equal(dispatch(start,{url:site},'public'),undefined)
   result('public',{run_id:run,status:'running',environment:'测试环境'})
-  for (const action of ['choose_login','credentials','request_code','resend_code']) assert.ok(dispatch(step,{run_id:run,action},action))
+  for (const action of ['choose_login','credentials','submit_login','send_code','request_code','resend_code']) assert.ok(dispatch(step,{run_id:run,action},action))
   event('查申请 Q123 ' + site)
   assert.equal(dispatch(start,{url:site},'business'),undefined)
   const other = '98765432-1010-4400-8111-012345678901'
@@ -446,7 +476,8 @@ test('宿主重启后仅恢复本会话真实的加载暂停，匿名限制贯�
   // 每个实例代表独立重建的宿主，只有数据库返回的原会话允许恢复。
   const recovering = (kind,paused=true) => host((_op,s,id) => s === 'chat-one' && id === run,
     () => ({run_id:run,waiting_for_render:paused,run_kind:kind}))
-  for (const [words,action] of [['继续等待','continue_render'],['结束等待','cancel_render'],['继续浏览器任务 ' + run,'continue_render']]) {
+  for (const [words,action] of [['继续等待','continue_render'],['结束等待','cancel_render'],['请继续等待吧','continue_render'],
+    ['帮我结束等待，保留已有结果','cancel_render'],['继续浏览器任务 ' + run,'continue_render']]) {
     const {event,dispatch} = recovering('read')
     event(words)
     assert.equal(dispatch(step,{run_id:run,action},'resume'),undefined)
@@ -477,16 +508,17 @@ test('继续等待后只接受宿主原运行交回的重发授权一次', () =>
 test('私密指令只交付站点、方式和本会话的引用，拒绝追加秘密与跨会话挪用', () => {
   const identity = 'fixture@example.test', phone = '13800001234'
   const ref = '073fb8ed-52c7-4a05-8868-1de166bb4399'
-  const command = parseAccountCommand('用 ' + identity + ' 的密码登录小鹿')
+  const command = prepareComposerText('用 ' + identity + ' 的密码登录小鹿')
   assert.equal(command.identifier,identity)
-  assert.equal(command.commandPrefix,'登录小鹿，使用密码登录，使用本机身份引用 ')
-  assert.equal(parseAccountCommand('登录小鹿，使用' + phone + '的验证码').identifier,phone)
-  assert.equal(parseAccountCommand('用' + phone + '登录小鹿，生产环境').commandPrefix,'登录小鹿，生产环境，使用本机身份引用 ')
-  for (const bad of ['用' + phone + '和' + identity + '登录小鹿','用' + phone + '登录小鹿，密码是 secret','只保存' + identity]) {
-    assert.equal(parseAccountCommand(bad),null)
+  assert.equal(command.publicText,'用 〔本机账号〕 的密码登录小鹿')
+  assert.equal(prepareComposerText('登录小鹿，使用' + phone + '的验证码').identifier,phone)
+  assert.equal(prepareComposerText('用' + phone + '登录小鹿，生产环境').publicText,'用〔本机账号〕登录小鹿，生产环境')
+  for (const bad of ['用' + phone + '和' + identity + '登录小鹿','用' + phone + '登录小鹿，密码是 secret，另一个密码：other']) {
+    assert.ok(prepareComposerText(bad).reason)
   }
+  assert.equal(prepareComposerText('只保存' + identity).publicText,'只保存〔本机账号〕')
   const {event, dispatch} = host(() => true, () => null,(session,value) => session === 'chat-one' && value === ref)
-  const words = command.commandPrefix + ref
+  const words = command.publicText + '\n本机身份引用 ' + ref
   const args = {site_name:'小鹿',login:true,login_method:'password',account_ref:ref}
   event(words)
   assert.equal(dispatch(start,args,'private'),undefined)
@@ -494,9 +526,74 @@ test('私密指令只交付站点、方式和本会话的引用，拒绝追加�
   assert.ok(dispatch(start,{...args,account_ref:null},'omitted'))
   const other = {id:'chat-two'}
   event(words,{kind:'user',rpcId:'another'},'user/message',other)
-  assert.ok(dispatch(start,args,'foreign',other))
+  assert.match(dispatch(start,args,'foreign',other), /请在当前消息框重新发送登录指令/u)
   event('用密码登录小鹿')
   assert.ok(dispatch(start,args,'unmentioned'))
+})
+
+test('混输账密后，口语化探索要求仍只允许原会话使用指定网址和一次性身份引用', () => {
+  const ref = '073fb8ed-52c7-4a05-8868-1de166bb4399'
+  const { event,dispatch } = host(() => true, () => null, (session,value) => session === 'chat-one' && value === ref)
+  const input = prepareComposerText('登录 ' + site + ' 账号 13800001234 密码 synthetic-pass 去理解下【个人中心】功能')
+  event(input.publicText + '\n本机身份引用 ' + ref)
+  const args = {url:site,login:true,login_method:'password',mode:'explore',goal:'个人中心',account_ref:ref}
+  assert.ok(dispatch(start,{...args,url:'https://other.example/'},'switched'))
+  assert.ok(dispatch(start,{...args,account_ref:null},'missing-ref'))
+  assert.equal(dispatch(start,args,'explore-profile'),undefined)
+})
+
+test('身份已消费后重复启动指向原运行，重复拦截后本轮停止操作并允许观察', () => {
+  const ref = '073fb8ed-52c7-4a05-8868-1de166bb4399'
+  let valid = true
+  const { event,dispatch,result } = host(() => true, () => null, () => valid)
+  event('登录 ' + site + ' 账号〔本机账号〕 密码〔本机密码〕 看个人中心\n本机身份引用 ' + ref)
+  const args = {url:site,login:true,login_method:'password',mode:'explore',goal:'个人中心',account_ref:ref}
+  assert.equal(dispatch(start,args,'open'),undefined)
+  result('open',{status:'running',run_id:run})
+  valid = false
+  assert.match(dispatch(start,{...args,mode:'task'},'retry'),new RegExp(run))
+  const submit = {run_id:run,action:'submit_login',ref:'s2:e7'}
+  assert.equal(dispatch(step,submit,'attempt'),undefined)
+  result('attempt',{status:'needs_attention',run_id:run,recovery:'keep_run'})
+  assert.equal(dispatch(step,submit,'again'),undefined)
+  result('again',{status:'needs_attention',run_id:run,recovery:'stop_retry'})
+  assert.match(dispatch(step,{run_id:run,action:'reopen_entry'},'reopen'),/停止自动操作/u)
+  assert.equal(dispatch(step,{run_id:run,action:'observe'},'read'),undefined)
+})
+
+test('凭据与业务要求倒装时模型决定查询或探索，换网址、忽略禁止登录或冒用方式均不授权', () => {
+  const ref = '073fb8ed-52c7-4a05-8868-1de166bb4399'
+  const { event,dispatch,result } = host(() => true, () => null, (session,value) => value === ref)
+  const input = prepareComposerText('帮我捋一捋修改密码的入口在哪？\n密码sample7 账号member，' + site)
+  const args = {url:site,account_ref:ref,login:true,login_method:'password'}
+  event(input.publicText + '\n本机身份引用 ' + ref)
+  for (const mode of ['task','explore']) {
+    assert.equal(dispatch(start,{...args,mode,goal:'个人中心'},mode),undefined)
+  }
+  assert.ok(dispatch(start,{...args,login_method:'verification_code'},'changed'))
+  assert.ok(dispatch(start,{url:site,account_ref:ref},'implicit-password'))
+  event('先别登录，只看公开页。' + input.publicText + '\n本机身份引用 ' + ref)
+  assert.ok(dispatch(start,args,'forbidden'))
+  assert.ok(dispatch(start,{url:site,account_ref:ref},'session'))
+  assert.equal(dispatch(start,{url:site},'anonymous'),undefined)
+  result('anonymous',{run_id:run,status:'running',environment:'测试环境'})
+  assert.ok(dispatch(step,{run_id:run,action:'choose_login'},'no-card'))
+})
+
+test('口语化描述不依赖业务动词，目标、环境与当前对话仍须匹配', () => {
+  const {event, dispatch} = host(() => true, () => ({run_id:run,site_name:'青河',entry_url:site,environment:'测试环境'}))
+  event('把测试环境里那堆东西捋一捋，尤其是修改资料这一页。')
+  const args = {site_name:'青河',environment:'测试环境',mode:'explore',goal:'修改资料'}
+  const fresh = host()
+  fresh.event('带我逛逛青河测试环境，尤其是修改资料这一页。')
+  assert.equal(fresh.dispatch(start,args,'named'),undefined)
+  assert.ok(fresh.dispatch(start,{...args,site_name:'河'},'partial'))
+  assert.equal(dispatch(start,args,'read'),undefined)
+  assert.ok(dispatch(start,{...args,site_name:'江城'},'wrong-site'))
+  assert.ok(dispatch(start,{...args,environment:'生产环境'},'wrong-env'))
+  event('那它的偏好设置又是干嘛的？')
+  assert.equal(dispatch(start,{previous_run_id:run,mode:'explore',goal:'偏好设置'},'followup'),undefined)
+  assert.ok(dispatch(start,{previous_run_id:run.replace('12345678','11111111')},'foreign'))
 })
 
 test('浏览器按用户给的完整网址、部署与身份启动，页面内容不能切换目标', () => {
@@ -615,6 +712,15 @@ test('同一会话有两项待输入时，最新卡片结束后恢复上一项�
   assert.equal((await call('one','status')).run,'first')
   await call('one','skip','first')
   assert.equal((await call('one','status')).run,null)
+  // 工具停止不经过卡片的提交接口。晚到的旧运行结案不能关闭新卡。
+  bind('one','older')
+  bind('one','newer')
+  pending.set('one',['newer'])
+  await bind.close('one','older')
+  assert.equal((await call('one','status')).run,'newer')
+  pending.set('one',[])
+  await bind.close('one','newer')
+  assert.equal((await call('one','status')).run,null)
   assert.equal((await call('two','status')).run,'other')
   assert.equal((await call('two','status')).revision,'other-card')
   const sample = 'synthetic-code'
@@ -704,6 +810,20 @@ test('仅首次缺环境的真实待办能展示并提交自定义环境', () =>
   assert.equal(dispatch(start,{...args,environment:'预发集成环境'},'resume'),undefined)
 })
 
+test('匿名访问在用户选完环境后仍然禁止启动登录卡或发码', () => {
+  const { event, dispatch, result } = host(() => true)
+  event('先别登录，只看公开页。' + site)
+  assert.equal(dispatch(start,{url:site},'public'),undefined)
+  result('public',{status:'ambiguous',url:site,environments:ambiguous.environments})
+  assert.equal(dispatch(ask,question,'environment'),undefined)
+  event('生产环境')
+  assert.equal(dispatch(start,{url:site,environment:'生产环境'},'selected'),undefined)
+  result('selected',{status:'running',run_id:run,environment:'生产环境'})
+  for (const action of ['choose_login','credentials','request_code']) {
+    assert.ok(dispatch(step,{run_id:run,action},action))
+  }
+})
+
 test('跳过选择不改址，其他会话及穿过无关消息的旧选择不能授权；紧邻的文字回答可恢复原任务', () => {
   const { event, dispatch, result } = host()
   // 先模拟存储层返回两个已登记的环境。
@@ -747,4 +867,82 @@ test('仅紧邻的同站点指令能沿用刚明确使用的环境', () => {
   event('介绍一下工具')
   event('把百度地址换成 new.example')
   assert.ok(dispatch(updateSite, { ...update, environment: '测试环境' }))
+})
+
+test('探索停止和续查只允许真人指定的原会话运行', () => {
+  const run = 'd45656a4-861c-4f35-96f6-9307417a2459'
+  const unrelated = '3365ad0a-a813-4fd7-baec-c45304a5da14'
+  const { event, dispatch } = host((action, session, id) => action === 'owns_browser' && session === 'chat-one' && id === run,
+    () => ({run_id:run}))
+  const step = (action, runId = run) => dispatch('mcp__atlas__atlas_browser_step', {run_id:runId,action})
+  const resume = options => dispatch('mcp__atlas__atlas_start_task', {mode:'explore',resume_run_id:run,...options})
+  for (const words of ['先别查了，停止当前探索吧','请先暂停一下这个探索']) {
+    event(words)
+    assert.equal(step('stop_exploration'),undefined)
+  }
+  for (const words of ['接着上次的探索继续查','继续上次的探索吧']) {
+    event(words)
+    assert.equal(resume(),undefined)
+  }
+  event('停止探索 ' + run.slice(0,-1))
+  assert.ok(step('stop_exploration'))
+  event('不要继续上次的探索')
+  assert.ok(resume())
+  event('不要停止探索')
+  assert.ok(step('stop_exploration'))
+  event('怎么停止探索？')
+  assert.ok(step('stop_exploration'))
+  event('停止当前探索')
+  assert.equal(step('stop_exploration'), undefined)
+  assert.ok(step('stop_exploration', unrelated))
+  assert.ok(step('click'))
+  assert.ok(resume())
+  event('继续探索 ' + unrelated)
+  assert.ok(resume())
+  event('继续上次的探索')
+  assert.equal(resume(), undefined)
+  assert.equal(resume({login:true,login_method:'password'}),undefined)
+  assert.ok(resume({url:site}))
+  assert.ok(resume({account_number:2}))
+})
+
+test('知识修订必须使用真人消息中的规则原文与当前运行范围', () => {
+  const run = 'd45656a4-861c-4f35-96f6-9307417a2459'
+  const { event, dispatch } = host((action, session, id) => action === 'owns_browser' && session === 'chat-one' && id === run,
+    () => ({run_id:run,site_name:'Aweb'}))
+  const knowledge = options => dispatch('mcp__atlas__atlas_project_knowledge', {run_id:run,...options})
+  const rule = {action:'remember_expectation',module:'申请管理',operation:'申请查询',expectation:'无记录时显示未找到'}
+  event('查看已学知识')
+  assert.equal(knowledge({action:'view'}), undefined)
+  assert.ok(knowledge(rule))
+  event('给本站记住申请查询的规则，无记录时显示未找到。')
+  assert.equal(knowledge(rule), undefined)
+  assert.ok(knowledge({...rule,operation:'账户查询'}))
+  assert.ok(knowledge({...rule,expectation:'无记录时显示失败'}))
+  event('不要记住本站申请查询的无记录时显示未找到。')
+  assert.ok(knowledge(rule))
+  event('看下本站申请查询记录里有没有无记录时显示未找到的问题？')
+  assert.ok(knowledge(rule))
+  event('看下本站申请查询记录里有没有无记录时显示未找到的问题')
+  assert.ok(knowledge(rule))
+  event('查看 Bweb 的知识')
+  assert.ok(knowledge({action:'export'}))
+})
+
+test('先点名账号再说站点时仍绑定当前真人明确指定的身份', () => {
+  const { event, dispatch } = host()
+  const name = 'mcp__atlas__atlas_start_task'
+  const options = {site_name:'星槐',environment:'测试环境',account_label:'经办账号',goal:'申请单处理进度'}
+  event('用经办账号在星槐测试环境帮我看看申请单 AP-123 的处理进度。')
+  assert.equal(dispatch(name,options), undefined)
+  assert.ok(dispatch(name,{...options,account_label:'复核账号'}))
+  assert.match(dispatch(name,{...options,account_label:undefined}), /account_label="经办账号"/u)
+  assert.ok(dispatch(name,{...options,account_label:undefined,account_number:2}))
+  assert.match(dispatch(name,{...options,login:true}), /省略 login 和 login_method/u)
+  assert.match(dispatch('mcp__atlas__open_site',{site_name:options.site_name,environment:options.environment}),
+    /atlas_start_task.*account_label="经办账号"/u)
+  for (const prefix of ['不要用', '不使用', '如果使用']) {
+    event(`${prefix}经办账号在星槐测试环境查申请单。`)
+    assert.ok(dispatch(name,options))
+  }
 })
