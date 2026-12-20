@@ -8,20 +8,31 @@ import { prepareComposerText } from '../integrations/dsh/site-entry/account-comm
 const site = 'https://public.example/demo'
 
 // 仅通过 rc.5 的公开事件与工具守卫契约驱动插件，不读取用户宿主数据。
-function host(checkBinding, lookupTarget = () => null, checkAccountRef = () => false) {
-  let observe, guard, ready
+function host(checkBinding, lookupTarget = () => null, checkAccountRef = () => false, input) {
+  let observe, guard, ready, dispose, archived, unarchiving, unload, settled
+  const live = new Map()
+  const executions = new Map()
   apply({
     // 该组只验证工具授权；真实 HTTP 插件在正式宿主中独立验收。
     inject() {},
-    on(name, listener) { assert.equal(name, 'session/event'); observe = listener },
+    sessions:live,
+    on(name, listener) {
+      if (name === 'session/disposed') dispose = listener
+      else if (name === 'workspace/session-archived') archived = listener
+      else if (name === 'workspace/session-unarchiving') unarchiving = listener
+      else if (name === 'tools/result') settled = listener
+      else if (name === 'dispose') unload = listener
+      else { assert.equal(name, 'session/event'); observe = listener }
+    },
     tools: { guard(callback) { guard = callback } },
     provide(name) { ready = name },
-  }, {checkBinding, lookupTarget, checkAccountRef})
+  }, {checkBinding, lookupTarget, checkAccountRef, input})
   assert.equal(ready, 'atlasPublicInputGuard')
   const session = {id:'chat-one'}
 
   // 模拟一条由原生会话控制器写入的消息，支持替换会话、来源及事件类型。
   function event(text, source = { kind: 'user', rpcId: 'fixture' }, type = 'user/message', target = session) {
+    live.set(target.id,target)
     observe(target, { type, data: { source, content: [{ type: 'text', text }] } })
   }
 
@@ -31,14 +42,162 @@ function host(checkBinding, lookupTarget = () => null, checkAccountRef = () => f
   }
   // 分派带真实 callId 的宿主工具，随后能按同一 ID 投递该工具的原生结果。
   function dispatch(name, args, callId, target = session) {
-    return guard({ name, arguments: args, callId, agent: { session: target } })
+    const execution = {name, arguments:args, callId, token:Symbol(), agent:{session:target}}
+    if (callId) executions.set(callId,execution)
+    return guard(execution)
+  }
+  // DSH 先按不可伪造的执行标识发布最终结果，再把文本结果写入会话。
+  function finish(execution, value, isError = false) {
+    settled(execution,{isError,content:[{type:'text',text:JSON.stringify(value)}]})
   }
   // 将 MCP 文本结果或原生追问答案以 DSH 的 tool/result 结构交给守卫。
   function result(toolCallId, value, target = session) {
+    const execution = executions.get(toolCallId)
+    if (execution?.agent.session === target) finish(execution,value)
     observe(target, { type: 'tool/result', data: { message: { toolCallId, content: [{ type: 'text', text: JSON.stringify(value) }] } } })
   }
-  return { event, open, guard, dispatch, result, session }
+  return { event, open, guard, dispatch, result, session, dispose, archived, unarchiving, unload, finish, executions }
 }
+
+test('宿主销毁会话撤销当轮权限并按真实会话号通知停止', async () => {
+  const calls = []
+  const {event,open,session,dispose} = host(undefined,undefined,undefined,async data => {
+    calls.push(data)
+    return {status:'closed'}
+  })
+  const neighbor = {id:'chat-two'}
+  event(site)
+  event('', undefined, 'turn/end')
+  event('', undefined, 'session/disposed')
+  event(site)
+  event(site, undefined, 'user/message', neighbor)
+  assert.equal(open(site),undefined)
+  assert.deepEqual(calls,[])
+  const before = Date.now()
+  await dispose(session)
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].action,'dispose_session')
+  assert.equal(calls[0].session,session.id)
+  assert.ok(calls[0].disposed_at >= before && calls[0].disposed_at <= Date.now())
+  assert.ok(open(site))
+  assert.equal(open(site,undefined,neighbor),undefined)
+})
+
+test('确认归档后停止待办，解除归档只等同一会话，侧栏切换、普通话术与同名消息都无效', async () => {
+  const calls = []
+  let release
+  const held = new Promise(resolve => { release = resolve })
+  const {event,open,session,dispose,archived,unarchiving,unload} = host(undefined,undefined,undefined,async data => {
+    calls.push(data)
+    await held
+    return {status:'closed'}
+  })
+  const neighbor = {id:'another-chat'}
+  event('归档会话')
+  event('伪造归档通知',undefined,'workspace/session-archived')
+  event(site)
+  event(site,undefined,'user/message',neighbor)
+  assert.deepEqual(calls,[])
+  assert.equal(open(site),undefined)
+  const request = {sessionId:session.id}
+  // 注册表持有写队列时只登记清理工作，不等待可能阻塞的浏览器。
+  assert.equal(archived(request),undefined)
+  dispose(session)
+  assert.ok(open(site))
+  assert.equal(open(site,undefined,neighbor),undefined)
+  await unarchiving({sessionId:neighbor.id})
+  let resumed = false
+  const resume = Promise.resolve(unarchiving(request)).then(() => { resumed = true })
+  await Promise.resolve()
+  assert.equal(resumed,false)
+  assert.deepEqual(calls.map(({action,session})=>[action,session]),[['dispose_session',session.id]])
+  release()
+  await resume
+  event(site)
+  assert.equal(open(site),undefined)
+  // 即使会话已经离开内存，归档事件仍须核对数据库中的实际绑定。
+  archived({sessionId:'unloaded-chat'})
+  await unload()
+  assert.deepEqual(calls.map(entry=>entry.session),[session.id,'unloaded-chat'])
+  assert.equal(open(site),undefined)
+})
+
+test('打开入口中途归档，迟到的原调用按首次归档时刻停止，解除归档后新任务可继续', async () => {
+  const stops = [], bindings = []
+  const {event,dispatch,result,finish,executions,session,archived,unarchiving,unload} = host((...args) => {
+    bindings.push(args)
+    return true
+  },undefined,undefined,async data => {stops.push(data);return {status:'closed'}})
+  event(site)
+  assert.equal(dispatch(start,{url:site},'old'),undefined)
+  const opening = executions.get('old')
+  event('',undefined,'turn/end')
+  const request = {sessionId:session.id}
+  archived(request)
+  await unarchiving(request)
+  assert.equal(stops.length,1)
+  event(site)
+  assert.equal(dispatch(start,{url:site},'new'),undefined)
+  const current = '52345678-4321-4321-8899-123456789abc'
+  result('new',{status:'running',run_id:current})
+  const delayed = {status:'waiting',run_id:run}
+  finish({...opening,token:Symbol()},delayed)
+  finish({...opening,agent:{session:{id:session.id}}},delayed)
+  finish({...opening,callId:'new'},delayed)
+  finish({...opening,name:step},delayed)
+  assert.deepEqual(bindings,[['bind_browser',session.id,current]])
+  await new Promise(resolve=>setTimeout(resolve,5))
+  finish(opening,delayed)
+  result('old',delayed)
+  await unload()
+  assert.deepEqual(bindings,[['bind_browser',session.id,current],['bind_browser',session.id,run]])
+  assert.deepEqual(stops,[stops[0],stops[0]])
+  assert.equal(dispatch(step,{run_id:current,action:'observe'},'keep'),undefined)
+  assert.ok(dispatch(step,{run_id:run,action:'observe'},'deny'))
+})
+
+test('迟到的错误回执、其他会话的运行和被守卫拒绝的调用都不触发停止', async () => {
+  const stops = [], bindings = []
+  const {event,dispatch,finish,executions,session,dispose,unload} = host((...args) => {
+    bindings.push(args)
+    return false
+  },undefined,undefined,async data => {stops.push(data);return {status:'closed'}})
+  event(site)
+  assert.ok(dispatch(start,{url:site+'/forbidden'},'denied'))
+  assert.equal(dispatch(start,{url:site},'error'),undefined)
+  assert.equal(dispatch(start,{url:site},'foreign'),undefined)
+  dispose(session)
+  const record = {run_id:run,status:'running'}
+  finish(executions.get('denied'),record)
+  finish(executions.get('error'),record,true)
+  finish(executions.get('foreign'),record)
+  await unload()
+  assert.deepEqual(bindings,[['bind_browser',session.id,run]])
+  assert.equal(stops.length,1)
+})
+
+test('归档清理尚未返回时补收启动回执，解除归档等两次核对都结束', async () => {
+  const stops = []
+  const {event,dispatch,finish,executions,session,archived,unarchiving} = host(() => true,
+    undefined,undefined,data => new Promise(resolve=>stops.push({data,resolve})))
+  event(site)
+  assert.equal(dispatch(start,{url:site},'pending'),undefined)
+  const request = {sessionId:session.id}
+  archived(request)
+  await Promise.resolve()
+  assert.equal(stops.length,1)
+  finish(executions.get('pending'),{run_id:run,status:'running'})
+  await Promise.resolve()
+  assert.equal(stops.length,2)
+  assert.deepEqual(stops[1].data,stops[0].data)
+  const complete = unarchiving(request)
+  stops[0].resolve({status:'closed'})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(unarchiving(request),complete)
+  stops[1].resolve({status:'closed'})
+  await complete
+  assert.equal(unarchiving(request),undefined)
+})
 
 test('用户在当前会话给出的公开地址与对应环境可用，标签不能被模型改写或省略', () => {
   const { event, open } = host()
@@ -82,6 +241,119 @@ test('用户在当前会话给出的公开地址与对应环境可用，标签�
   event('打开 ' + site + '，部署名 RedLane')
   assert.equal(open(site, 'RedLane'), undefined)
   assert.ok(open(site, 'Red'))
+})
+
+
+test('查询规则来自用户陈述，各条件独立授权，禁止举例、反问、篡改与跨运行写入', () => {
+  const {event, dispatch, result} = host(() => true)
+  const message = '测试 ' + site + ' 的申请查询。编号 A-1 的状态应为待处理。编号 A-2 应该查不到记录。'
+  const save = (options, id) => dispatch('mcp__atlas__atlas_project_knowledge',
+    {action:'remember_expectation',run_id:run,module:'申请管理',operation:'申请查询',...options}, id)
+  const first = {expectation:'编号 A-1 的状态应为待处理',rule:{kind:'equals',when:{编号:'A-1'},field:'状态',expected:'待处理'}}
+  const second = {expectation:'编号 A-2 应该查不到记录',rule:{kind:'empty',when:{编号:'A-2'}}}
+  event(message)
+  assert.equal(dispatch(start,{url:site,mode:'test'},'test'), undefined)
+  result('test',{status:'running',run_id:run,test:{cases:[]}})
+  assert.ok(save({...first,run_id:'12345678-4321-4321-8899-123456789aba'}))
+  assert.ok(save({...first,rule:{...first.rule,expected:'已通过'}}))
+  assert.ok(save({...first,rule:{...first.rule,when:{编号:'A-2'}}}))
+  assert.ok(save({...first,replace_revision:1}))
+  assert.equal(save(first,'attempt'),undefined)
+  assert.ok(save(first))
+  result('attempt',{status:'needs_attention'})
+  assert.equal(save(first,'retry'),undefined)
+  result('retry',{status:'saved'})
+  assert.ok(save(first))
+  assert.ok(save({...first,expectation:first.expectation+'。'}))
+  assert.equal(save(second),undefined)
+  for (const text of ['举例说，','假设','是否','不用记录，','不要记住','网页上写着','模型推断']) {
+    event(text + first.expectation + '。' + run)
+    assert.ok(save(first))
+  }
+  event('仅本次，' + first.expectation + '。运行 ' + run)
+  assert.ok(save(first))
+  assert.equal(save({...first,temporary:true}),undefined)
+})
+
+test('只要计划不访问，运行中明确调整才能执行，后续补判无需重新打开站点', () => {
+  const {event,dispatch,result,open} = host((_,session,id)=>session==='chat-one' && id===run)
+  const plan = () => dispatch(step,{run_id:run,action:'plan_tests'})
+  const save = () => dispatch('mcp__atlas__atlas_project_knowledge',{run_id:run,action:'remember_expectation',
+    operation:'申请查询',expectation:'编号 A-3 应该查不到记录',rule:{kind:'empty',when:{编号:'A-3'}},recheck_step:7})
+  for (const words of ['只给我列出测试计划','规划一下，暂不执行','只要测试用例','不用实际操作']) {
+    event(site + '，' + words)
+    assert.ok(dispatch(start,{url:site,mode:'test'}))
+    assert.ok(open(site))
+  }
+  event('只测试 ' + site + ' 的查询，不要打开详情。')
+  assert.equal(dispatch(start,{url:site,mode:'test'},'limited'), undefined)
+  event('请测试 ' + site + ' 的申请查询，先列计划再执行')
+  assert.equal(dispatch(start,{url:site,mode:'test'},'test'), undefined)
+  result('test',{run_id:run,status:'running',test:{cases:[]}})
+  for (const words of ['如何修改测试计划？','不要调整测试计划','去另一个站点增加状态筛选','增加条件 '+site]) {
+    event(words)
+    assert.ok(plan())
+  }
+  event('增加状态筛选和翻页场景')
+  assert.equal(plan(),undefined)
+  event('继续刚才的测试')
+  assert.equal(dispatch(step,{run_id:run,action:'finish_tests'},'end'),undefined)
+  result('end',{run_id:run,status:'read',test:{cases:[]}})
+  event('编号 A-3 应该查不到记录，补判。')
+  assert.equal(save(),undefined)
+  assert.ok(plan())
+  event('另一个站点编号 A-3 应该查不到记录')
+  assert.ok(save())
+})
+
+test('停止测试只能由原会话真人明确发起，普通消息不授权停止', () => {
+  const {event,dispatch,result} = host((_,session,id)=>session==='chat-one' && id===run)
+  const stop = () => dispatch(step,{run_id:run,action:'stop_tests'})
+  event('请测试 ' + site + ' 申请查询')
+  assert.equal(dispatch(start,{url:site,mode:'test'},'test'), undefined)
+  result('test',{run_id:run,status:'running',test:{cases:[]}})
+  assert.ok(stop())
+  event('怎么停止测试？')
+  assert.ok(stop())
+  event('不要停止测试')
+  assert.ok(stop())
+  event('请停止当前测试，保留结果')
+  assert.equal(stop(), undefined)
+})
+
+test('要求依据原记录补判时，漏传步骤须先纠正，同轮不再发起浏览或单独写入规则', () => {
+  const {event,dispatch,result,open} = host((_,session,id)=>session==='chat-one' && id===run)
+  const knowledge = 'mcp__atlas__atlas_project_knowledge'
+  const args = {action:'remember_expectation',run_id:run,operation:'申请查询',module:'申请管理',
+    expectation:'编号 A-1 的状态应为待处理',rule:{kind:'equals',when:{编号:'A-1'},field:'状态',expected:'待处理'}}
+  event('这是示例测试环境 ' + site + '，测试申请查询。')
+  assert.match(dispatch(start,{url:site,mode:'test',environment:'示例测试环境'}),/environment="测试环境"/)
+  assert.equal(dispatch(start,{url:site,mode:'test',environment:'测试环境'},'start'),undefined)
+  result('start',{run_id:run,status:'running',test:{cases:[]}})
+  assert.equal(dispatch(step,{run_id:run,action:'finish_tests'},'end'),undefined)
+  result('end',{run_id:run,status:'read',test:{cases:[{step:6,verdict:'undetermined'}]}})
+  event(args.expectation+'。用已有证据补判。')
+  assert.match(dispatch(knowledge,args,'bad'),/recheck_step/)
+  assert.equal(dispatch(knowledge,{run_id:run,action:'view'}),undefined)
+  assert.match(dispatch(knowledge,{...args,action:'view',recheck_step:6}),/remember_expectation/)
+  assert.match(dispatch(step,{run_id:run,action:'check_test',scenario:1}),/recheck_step/)
+  assert.match(dispatch(start,{mode:'test',goal:'申请查询'}),/recheck_step/)
+  assert.equal(dispatch(knowledge,{...args,recheck_step:6},'correct'),undefined)
+  result('correct',{status:'saved',assessment:{verdict:'passed'}})
+  assert.ok(dispatch(knowledge,{...args,recheck_step:6},'repeat'))
+  for (const words of ['只查历史','只看历史','只回查历史','只回查上次测试的结果','查看运行 '+run,
+                       '不要重新访问网站','查看运行 '+run+'，不要重新访问网站','根据已有证据判断']) {
+    event(words)
+    assert.ok(dispatch(start,{mode:'task',goal:'申请查询'}))
+    assert.ok(dispatch('mcp__atlas__read_demo_page',{}))
+    assert.ok(open(site))
+  }
+  event('查看上次记录后重新测试 '+site+' 的申请查询')
+  assert.equal(dispatch(start,{url:site,mode:'test'}),undefined)
+  for (const text of ['查看历史订单','查询运行日志','查看历史申请的详情']) {
+    event('打开 '+site+'，'+text)
+    assert.equal(dispatch(start,{url:site,mode:'task',goal:text}),undefined)
+  }
 })
 
 test('显式登录意图与旧单例配置保持绑定，不把新站或模型文字转成旧账号登录', () => {
@@ -347,6 +619,38 @@ test('密码任务结束或宿主重启后按当前真人会话找回目标，�
   assert.ok(dispatch(start,{...code,url:'https://other.example/'},'update'))
 })
 
+test('原账号及本机已保存的身份交给本机选择，不得当成账号别名或指定任意编号', () => {
+  const {event,dispatch} = host()
+  const args = {site_name:'星槐',environment:'生产环境',url:site,mode:'test',login:true,login_method:'password'}
+  event(`请测试星槐（生产环境，${site}）的个人中心。请在一个测试运行里从密码登录开始，使用本机已保存的原账号，实际提交登录`)
+  assert.equal(dispatch(start,args),undefined)
+  assert.ok(dispatch(start,{...args,account_label:'本机已保存的原账号'}))
+  const login = {site_name:'星槐',login:true}
+  for (const phrase of ['原账号','本机已保存的账号','本机已保存的原账号','本地已有账户','之前的身份']) {
+    event(`用${phrase}登录星槐`)
+    assert.equal(dispatch(start,login),undefined)
+    assert.ok(dispatch(start,{...login,account_label:phrase}))
+    assert.ok(dispatch(start,{...login,account_label:'审核岗'}))
+    assert.ok(dispatch(start,{...login,account_number:2}))
+    assert.ok(dispatch(start,{...login,new_account:true}))
+  }
+})
+
+test('明确点名的编号、引号别名和带原字的岗位名仍须原样匹配', () => {
+  const {event,dispatch} = host()
+  const args = {site_name:'星槐',login:true}
+  event('用本机已保存的原账号 2 登录星槐')
+  assert.equal(dispatch(start,{...args,account_number:2}),undefined)
+  assert.ok(dispatch(start,args))
+  assert.ok(dispatch(start,{...args,account_number:1}))
+  for (const [phrase,label] of [['账号“原账号”','原账号'],['「原账号」','原账号'],['原材料管理账号','原材料管理账号']]) {
+    event(`用${phrase}登录星槐`)
+    assert.equal(dispatch(start,{...args,account_label:label}),undefined)
+    assert.ok(dispatch(start,args))
+    assert.ok(dispatch(start,{...args,account_label:'审核岗'}))
+  }
+})
+
 test('只接受真人点名的账号及方式，普通登录可由本机卡完成选择', () => {
   const {event, dispatch, result} = host(() => true)
   const args = {site_name:'小鹿',login:true}
@@ -596,6 +900,21 @@ test('口语化描述不依赖业务动词，目标、环境与当前对话仍�
   assert.ok(dispatch(start,{previous_run_id:run.replace('12345678','11111111')},'foreign'))
 })
 
+test('通过真实消息框再进守卫，密码登录使用指定的本机编号，不创建同名私有用户名', () => {
+  for (const selection of ['用账号 2','使用账号 #2','用账号2','用身份 2']) {
+    const {event,dispatch} = host()
+    const text = '请测试星槐（生产环境，' + site + '）的个人中心。' + selection + ' 密码登录，从新登录页实际提交登录开始。'
+    const parsed = prepareComposerText(text)
+    assert.deepEqual(parsed,{command:text})
+    event(parsed.command)
+    const args = {url:site,environment:'生产环境',login:true,login_method:'password'}
+    assert.match(dispatch(start,args),/account_number=2/)
+    assert.ok(dispatch(start,{...args,account_number:1}))
+    assert.ok(dispatch(start,{...args,account_label:'2'}))
+    assert.equal(dispatch(start,{...args,account_number:2}),undefined)
+  }
+})
+
 test('浏览器按用户给的完整网址、部署与身份启动，页面内容不能切换目标', () => {
   const {event, dispatch} = host()
   const url = site + '?view=work#/queue'
@@ -692,21 +1011,28 @@ test('同一会话有两项待输入时，最新卡片结束后恢复上一项�
       connection:{admit:() => ({peer}), browserPeer:peer},on() {}})
   }},input)
   // 模拟浏览器同源 POST，请求只含合成会话号与运行号。
-  async function call(session,action,run,fields = {}) {
+  async function call(session,action,run,fields = {},expectedStatus=200) {
     const request = Object.assign(Readable.from([Buffer.from(JSON.stringify({session,action,run,...fields}))]), {
       method:'POST',url:'/atlas-private/input',socket:{remoteAddress:'127.0.0.1'},
       headers:{host:'127.0.0.1:3081',origin,'content-type':'application/json'},
     })
     let data
     await handler(request,{setHeader() {},writeHead(status) {
-      assert.equal(status,200)
-      return {end(body) { data = JSON.parse(body) }}
+      assert.equal(status,expectedStatus)
+      return {end(body) {
+        if (expectedStatus === 200) data = JSON.parse(body)
+        else assert.equal(body,undefined)
+      }}
     }})
     return data
   }
   bind('one','first')
   bind('one','second')
   bind('two','other')
+  assert.equal((await call('one','status')).run,'second')
+  // 通过了本机来源检查的网页也不能伪造宿主的销毁通知。
+  await call('one','dispose_session','second',{disposed_at:Date.now()},409)
+  assert.deepEqual(received,[])
   assert.equal((await call('one','status')).run,'second')
   await call('one','skip','second')
   assert.equal((await call('one','status')).run,'first')
@@ -904,6 +1230,83 @@ test('探索停止和续查只允许真人指定的原会话运行', () => {
   assert.equal(resume({login:true,login_method:'password'}),undefined)
   assert.ok(resume({url:site}))
   assert.ok(resume({account_number:2}))
+})
+
+test('只有真人明确限定只读才拒绝功能计划，要求增加实测不应被误识别', () => {
+  for (const [instruction, denied] of [['只读检查',true], ['只测回显',true], ['不修改',true], ['禁止保存',true],
+    ['不要只读',false], ['不要只测回显',false], ['不要只验证展示',false]]) {
+    const { event, dispatch, result } = host(() => true)
+    event('请测试 ' + site + ' 的书架偏好功能，' + instruction + '。')
+    assert.equal(dispatch(start,{url:site,mode:'test'},'open'),undefined)
+    result('open',{status:'running',run_id:run,test:{cases:[]}})
+    const refusal=dispatch(step,{run_id:run, action:'plan_function',functional:{module:'书架'}})
+    if(denied)assert.match(refusal,/只读/)
+    else assert.equal(refusal,undefined)
+  }
+})
+
+test('中断恢复只允许用户指定的来源运行，不能退化成普通修改或把新测试改为恢复', () => {
+  const source = '099ade21-1419-4fa1-8054-d8c19cfaf045'
+  for (const recovery of [true,false]) {
+    const {event,dispatch,result} = host(() => true)
+    event('请测试星槐（生产环境，' + site + '）的偏好设置。' + (recovery ? '恢复来源运行号 ' + source : '修改名称'))
+    assert.equal(dispatch(start,{url:site,environment:'生产环境',mode:'test'},'open'),undefined)
+    result('open',{status:'running',run_id:run,observation:{}})
+    const plan = id => dispatch(step,{run_id:run,action:'plan_function',functional:{
+      module:'偏好设置',fields:['名称'],checks:['edit'],restore_run_id:id}})
+    assert.equal(plan(recovery ? source : undefined),undefined)
+    assert.match(plan(recovery ? undefined : source),/恢复来源运行号/)
+    assert.match(plan('199ade21-1419-4fa1-8054-d8c19cfaf045'),/恢复来源运行号/)
+  }
+})
+
+test('分项提交与禁止上传不能误判全程只读，等待后仍必须排除文件及其他写入入口', () => {
+  const {event,dispatch,result} = host(() => true)
+  const text = '请测试星槐（生产环境，' + site + '）的偏好设置。用账号 2 密码登录。'
+    + '只实际修改名称、日期、类别，分别提交保存、重新进入核对、恢复原值并再次重进核对。不上传封面，不做其他修改。'
+  event(prepareComposerText(text).command)
+  assert.equal(dispatch(start,{url:site,environment:'生产环境',mode:'test',login:true,login_method:'password',account_number:2},'open'),undefined)
+  result('open',{status:'waiting',run_id:run,waiting_for_render:true})
+  event('继续',{kind:'user',rpcId:'continue'})
+  assert.equal(dispatch(step,{run_id:run,action:'continue_render'},'continue'),undefined)
+  result('continue',{status:'running',run_id:run,observation:{}})
+  // 复用同一会话和运行，避免把续办后的“继续”当成扩大原范围的许可。
+  const plan = options => dispatch(step,{run_id:run,action:'plan_function',functional:{module:'偏好设置',...options}})
+  const edit = {fields:['名称','日期','类别'],checks:['edit']}
+  assert.equal(plan(edit),undefined)
+  for (const extra of [{checks:[]},{checks:['edit','upload']},{checks:['validation']},{checks:['cancel']},
+    {conversation:true},{fields:[]},{fields:['库存']}]) assert.match(plan({...edit,...extra}),/上传/)
+})
+
+test('分别、类别等词不表达禁止操作，真正的否定和只读限制优先', () => {
+  for (const [instruction,denied] of [['分别提交',false],['类别修改',false],['性别修改后重进',false],
+    ['请别提交',true],['千万别上传',true],['只读，不上传',true],['请别修改，不上传',true],
+    ['别保存',true],['你可别保存',true],['不做任何修改',true],['不要分别提交',true],['禁止写入，分别核对',true],
+    ['只查看提交按钮，别上传',true],['先不上传，检查保存按钮是否可见',true],['实际提交登录，检查设置，不上传文件',true],
+    ['不上传图片，不要编辑或更改任何资料',true],['修改标题，不能点保存，不上传',true],
+    ['不上传，不要点击「保存」',true],['不上传，只修改日期',true],['不上传，只修改标题',false]]) {
+    const {event,dispatch,result} = host(() => true)
+    event('请测试 ' + site + ' 的设置，' + instruction + '。')
+    assert.equal(dispatch(start,{url:site,mode:'test'},'open'),undefined)
+    result('open',{status:'running',run_id:run})
+    const refusal = dispatch(step,{run_id:run,action:'plan_function',functional:{module:'设置',fields:['标题'],checks:['edit']}})
+    assert.equal(Boolean(refusal),denied,instruction)
+  }
+})
+
+test('边界值规则只采纳真实用户给出的字段、上限方向、数字和本次范围', () => {
+  const {event, dispatch, result} = host(() => true)
+  const expectation='仅本次要求书架名称最多 6 个字符'
+  event('请测试 ' + site + ' 的书架偏好。' + expectation + '。')
+  assert.equal(dispatch(start,{url:site,mode:'test'},'open'),undefined)
+  result('open',{status:'running',run_id:run,test:{cases:[]}})
+  const remember = (kind,expected,temporary=true) => dispatch('mcp__atlas__atlas_project_knowledge',{
+    run_id:run,action:'remember_expectation',module:'书架偏好',operation:'功能测试',expectation,temporary,
+    rule:{kind,expected,field:'书架名称'}})
+  assert.ok(remember('min_length','6'))
+  assert.ok(remember('max_length','7'))
+  assert.ok(remember('max_length','6',false))
+  assert.equal(remember('max_length','6'),undefined)
 })
 
 test('知识修订必须使用真人消息中的规则原文与当前运行范围', () => {

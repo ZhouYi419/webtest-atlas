@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 
-RUN_STORE_VERSION = 5
+RUN_STORE_VERSION = 7
 
 
 class RunStoreVersionError(sqlite3.DatabaseError):
@@ -115,7 +115,7 @@ class Store:
     """按运行 ID 保存结果，保证状态和步骤在同一事务中可见。"""
 
     def __init__(self, db_path: Path, *, initialize: bool = True):
-        """由主宿主准备运行库；私有卡只连接已有文件，业务事务会核对版本。"""
+        """主宿主在同一事务中升级运行库和测试证据，私有卡只读已准备的库。"""
         self.db_path = Path(db_path)
         if not initialize:
             self.db_path.stat()
@@ -124,6 +124,12 @@ class Store:
         with self._transaction(mode="rwc") as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == RUN_STORE_VERSION:
+                return
+            if version == 6:
+                self._add_function_tests(db)
+                return
+            if version == 5:
+                self._add_query_tests(db)
                 return
             if version in (2, 3, 4):
                 if version == 2:
@@ -248,11 +254,51 @@ class Store:
 
     @staticmethod
     def _add_query_knowledge(db: sqlite3.Connection) -> None:
-        """追加方法与来源分开的知识结构，旧方法和关联的运行凭证仍可查回。"""
+        """保留老版本的方法与来源，再统一追加查询断言和规则归属。"""
         from .query_knowledge import create_tables, migrate_legacy_methods
 
         create_tables(db)
         migrate_legacy_methods(db)
+        Store._add_query_tests(db)
+
+    @staticmethod
+    def _add_query_tests(db: sqlite3.Connection) -> None:
+        """旧规则仍按原操作分组。计划为空值的历史任务不会被判作测试。"""
+        for table, definitions in (
+            ("exploration_runs", ("test_plan TEXT", "test_context BLOB")),
+            ("knowledge_expectations", ("rule_key TEXT NOT NULL DEFAULT ''", "rule_json TEXT")),
+        ):
+            fields = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+            for definition in definitions:
+                if definition.split()[0] not in fields:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
+        db.execute("""CREATE TABLE IF NOT EXISTS query_results (
+            run_id TEXT NOT NULL, step INTEGER NOT NULL, scenario INTEGER NOT NULL CHECK(scenario > 0),
+            verdict TEXT NOT NULL CHECK(verdict IN ('passed','failed','blocked','error','undetermined')),
+            evidence TEXT NOT NULL, screenshot TEXT, reassesses INTEGER,
+            PRIMARY KEY(run_id,step),
+            FOREIGN KEY(run_id,step) REFERENCES steps(run_id,seq),
+            FOREIGN KEY(run_id,reassesses) REFERENCES query_results(run_id,step))""")
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS query_result_original
+                   ON query_results(run_id,scenario) WHERE reassesses IS NULL""")
+        Store._add_function_tests(db)
+
+    @staticmethod
+    def _add_function_tests(db: sqlite3.Connection) -> None:
+        """第七版单独保留测试对象授权和恢复材料。中断清理浏览器时仍能按运行号找到未核实的写入。"""
+        db.execute("""CREATE TABLE IF NOT EXISTS functional_runs (
+            run_id TEXT PRIMARY KEY REFERENCES browser_tasks(run_id),
+            scope_key TEXT NOT NULL, scope BLOB NOT NULL, baseline BLOB,
+            permission TEXT NOT NULL CHECK(permission IN ('ask','readonly','once','remembered')),
+            recovery TEXT NOT NULL DEFAULT 'untouched' CHECK(recovery IN
+                ('untouched','pending','unchanged','restored','conflict','failed','residue')),
+            active_case INTEGER, recovery_note TEXT NOT NULL DEFAULT '')""")
+        db.execute("""CREATE TABLE IF NOT EXISTS test_grants (
+            scope_key TEXT PRIMARY KEY NOT NULL, deployment_id TEXT NOT NULL REFERENCES deployments(deployment_id),
+            source_run TEXT NOT NULL REFERENCES functional_runs(run_id), approved_at TEXT NOT NULL, display BLOB NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS test_report_views (
+            session_id TEXT NOT NULL, turn_start INTEGER NOT NULL CHECK(turn_start>=0),
+            run_id TEXT NOT NULL REFERENCES browser_tasks(run_id), PRIMARY KEY(session_id,turn_start,run_id))""")
         db.execute(f"PRAGMA user_version = {RUN_STORE_VERSION}")
 
     @contextmanager
@@ -489,10 +535,17 @@ class Store:
         with self._transaction() as db:
             self._finish(db, run_id, status, reason, title, marker)
 
+    @staticmethod
+    def release_restored(db, run):
+        """已恢复或未写入的业务任务不保留原值。未决操作须在重启后仍可追查。"""
+        db.execute("""UPDATE functional_runs SET baseline=NULL WHERE run_id=?
+                   AND recovery NOT IN ('pending','conflict','failed')""", (run,))
+
     def _recover_interruption(self, db: sqlite3.Connection, owner: sqlite3.Row, *, orphans=None) -> bool:
-        """在当前事务中核实并结清已中断的运行，保留仍存活进程的记录。"""
+        """结清已中断运行，保留活跃进程及可能已经生效的写入恢复点。"""
         run_id = owner["run_id"]
-        exploration = db.execute("SELECT host_pid,host_stamp FROM exploration_runs WHERE run_id=? AND mode='explore'",
+        exploration = db.execute("""SELECT host_pid,host_stamp,test_plan FROM exploration_runs
+                                 WHERE run_id=? AND (mode='explore' OR test_plan IS NOT NULL)""",
                                  (run_id,)).fetchone()
         browser_exited = _owner_exited(owner["owner_pid"], owner["owner_stamp"])
         host_exited = exploration and exploration["host_pid"] and _owner_exited(exploration["host_pid"], exploration["host_stamp"])
@@ -507,8 +560,15 @@ class Store:
                 task = db.execute("SELECT handle FROM browser_tasks WHERE run_id=?", (run_id,)).fetchone()
                 if task and task["handle"]:
                     orphans.append(_unseal(task["handle"], run_id + "/browser"))
-            db.execute("UPDATE exploration_runs SET stop_reason='interrupted' WHERE run_id=?", (run_id,))
-            reason = "探索进程已中断。已保存当前发现，可从本次记录继续。"
+            db.execute("UPDATE exploration_runs SET stop_reason='interrupted',test_context=NULL WHERE run_id=?", (run_id,))
+            self.release_restored(db, run_id)
+            reason = ("查询测试已中断，可按本次编号查看已核实的场景和未完成项。" if exploration["test_plan"] is not None
+                      else "探索进程已中断。已保存当前发现，可从本次记录继续。")
+            recovery = db.execute("SELECT recovery,active_case FROM functional_runs WHERE run_id=?", (run_id,)).fetchone()
+            if recovery:
+                reason = "功能测试已中断，已保存已执行用例。"
+                if recovery["active_case"]:
+                    reason += f"用例 {recovery['active_case']} 存在待核实变更，请先核实原对象，禁止重发。"
         self._finish(db, run_id, "error", reason, None, None)
         db.execute("UPDATE detail_tasks SET phase='done' WHERE run_id=?", (run_id,))
         db.execute("""UPDATE browser_tasks SET phase='done',handle=NULL,identity=NULL,private_fields=NULL,
@@ -517,7 +577,7 @@ class Store:
         return True
 
     def get(self, run_id: str) -> dict | None:
-        """按 ID 读取结果和有序证据，对已证实的进程中断补记终态。"""
+        """按 ID 读取有序证据。测试结案与回查使用同一次读取的判定和真实步骤，不访问旧页面。"""
         from .query_knowledge import exploration_progress
         orphans = []
         with self._transaction() as db:
@@ -544,6 +604,9 @@ class Store:
             task = db.execute("SELECT detail_url, phase, purpose FROM detail_tasks WHERE run_id=?", (run_id,)).fetchone()
             browser = db.execute("SELECT phase,authenticated,outcome FROM browser_tasks WHERE run_id=?", (run_id,)).fetchone()
             exploration = exploration_progress(db, run_id) if browser else None
+            if browser:
+                from .query_testing import test_report
+                report = test_report(db, run_id)
         if orphans:
             from .agent_browser import close_browser
             for handle in orphans:
@@ -561,4 +624,11 @@ class Store:
                           authenticated=bool(browser["authenticated"]), outcome=browser["outcome"])
         if exploration:
             record["exploration"] = exploration
-        return {**record, "steps": [dict(step) for step in steps]}
+        record["steps"] = [dict(step) for step in steps]
+        if browser and report:
+            from .query_report import build_report, overview
+
+            record["test"] = report
+            report["overview"] = overview(report, record["steps"])
+            report["report_text"] = build_report({**report, "run_id": run_id}, record["steps"])
+        return record

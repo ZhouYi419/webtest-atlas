@@ -3,7 +3,7 @@
 import os
 from uuid import uuid4
 
-from . import auth_receivers
+from . import auth_receivers, functional_access
 from .site_config import SiteConfigError, _seal, _unseal
 from .store import _owner_exited, _process_stamp, _utc_now
 
@@ -82,10 +82,12 @@ def identity_for_username(db, deployment, username):
 
 
 def card_record(store, db, task):
-    """为已绑定的私有卡列出真实候选、已定选项和上次成功的组合。"""
+    """为已绑定的私有卡列出实际授权范围或身份候选，不向对话返回账号与权限内容。"""
     run = task["run_id"]
     fields = _unseal(task["private_fields"], run + "/fields")
     site = db.execute("SELECT site_name FROM site_entries WHERE deployment_id=?", (task["deployment_id"],)).fetchone()
+    if fields.get("purpose") == "test_changes":
+        return {"status": "input", **fields, "site_name": site[0] if site else None, "environment": task["environment"]}
     if fields.get("purpose") == "receiver":
         # 只比较当前部署、登录来源与用途，不向卡片列出其他历史接收方。
         changed = auth_receivers.receiver_changed(store.db_path, task["deployment_id"], fields)
@@ -217,11 +219,14 @@ def queue_identity(store, db, task, data):
 
 
 def input_receipt(store, db, run, fields, receipt):
-    """保存本机卡的非敏感回执，唤醒原浏览器；验证码本身只交给浏览器进程。"""
+    """保存本机卡的非敏感回执，区分业务修改与认证，不把业务卡当作登录成功。"""
     fields["receipt"] = receipt
     reason = {"filled": "本机验证码已填写，继续原任务。", "resend": "已请求重新获取验证码。",
               "reobserve": "验证码填写结果待核对，继续观察原页面。",
               "once": "已允许本次认证请求。", "remember": "已在本机记住此用途的认证接收方。",
+              "test_once": "仅允许本次约定范围内的测试和恢复。", "test_readonly": "只检查展示，未允许任何业务修改。",
+              "test_remember": "已记住测试环境的指定对象、字段和操作范围。",
+              "test_review": "已撤下原卡，仅重新核对当前对象和范围。",
               "review": "已取消原请求，仅重新检查当前页面。"}[receipt]
     db.execute("""UPDATE browser_tasks SET phase='ready',private_fields=?,actor_pid=NULL,actor_stamp=NULL
                   WHERE run_id=?""", (_seal(fields, run + "/fields"), run))
@@ -269,19 +274,21 @@ def accept_receiver(store, db, task, fields, data, valid):
 
 
 def private_task(store, data, run):
-    """认证后的本机端点绑定会话、提供卡片并领取提交，仅受理当前会话的运行。"""
+    """仅受理当前会话的私有卡。业务测试、接收方和登录决定互不通用。"""
     action, session = data["action"], data["session"]
     if not isinstance(session, str) or not session:
         raise SiteConfigError("当前对话无效。")
-    valid = (action == "submit" and data.get("decision") in ("once", "remember")
-             and verify_receiver_card(store, session, run, data.get("card_id")))
+    confirm = action == "submit" and data.get("decision") in ("once", "remember")
+    valid = confirm and verify_receiver_card(store, session, run, data.get("card_id"))
+    valid_test = confirm and not valid and functional_access.verify_card(store, session, run, data.get("card_id"))
     with store._transaction(mode="ro" if action in CARD_READ_ACTIONS else "rw") as db:
         if action in {"receivers", "revoke_receiver"}:
             revoke_id = data.get("rule_id") if action == "revoke_receiver" else None
             if action == "revoke_receiver" and (not isinstance(revoke_id, str) or len(revoke_id) != 64):
                 raise SiteConfigError("请选择当前对话的授权。")
             try:
-                return {"receivers": auth_receivers.session_rules(store.db_path, db, session, revoke_id=revoke_id)}
+                entries = auth_receivers.session_rules(store.db_path, db, session, revoke_id=revoke_id)
+                return {"receivers": entries + functional_access.session_grants(db, session, revoke_id)}
             except (OSError, ValueError):
                 raise SiteConfigError("本机授权文件无法读取或更新，请稍后重试。") from None
         if action == "last_browser_target":
@@ -330,6 +337,8 @@ def private_task(store, data, run):
             from .browser_tasks import exploration_unavailable, exploration_row
             budget = exploration_row(db, run)
             if exploration_unavailable(budget):
+                if budget["test_plan"] is not None:
+                    return {"status": "expired", "reason": "测试已停止或到期，未接收输入。可按运行号查看已完成场景。"}
                 return {"status": "expired", "reason": "本次探索已停止或已达到上限，未接收输入。可在对话中继续探索，已有发现会保留。"}
             if action == "card":
                 result = card_record(store, db, task)
@@ -349,6 +358,9 @@ def private_task(store, data, run):
             return {"run_id": run, "status": "running", "resume_browser": True, "reason": "私有输入已受理。"}
         if action in {"submit", "resend"} and task["phase"] == "input":
             fields = _unseal(task["private_fields"], run + "/fields")
+            if fields.get("purpose") == "test_changes":
+                error = functional_access.accept_card(db, task, fields, data, valid_test)
+                return error or input_receipt(store, db, run, fields, "test_" + data["decision"])
             if fields.get("purpose") == "receiver":
                 return accept_receiver(store, db, task, fields, data, valid)
             if data.get("decision") is not None:

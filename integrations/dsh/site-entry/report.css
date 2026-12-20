@@ -1,0 +1,64 @@
+/* 报告嵌入原回复，只约束该区域。结果、错误和恢复状态同时用文字和颜色表达。 */
+[data-atlas-report] {
+  --ink: light-dark(#172335,#edf1fa);
+  --quiet: light-dark(#546377,#b6c2d7);
+  --edge: light-dark(#dbe2eb,#394552);
+  --link: light-dark(#3054b4,#b8ceff);
+  --bad: light-dark(#b22d36,#ffa4ae);
+  color: var(--ink); line-height: 1.65; font-size: 14px;
+  padding-block: 10px; width: 100%; min-width: 0; overflow-wrap: anywhere;
+  container: atlas-result / inline-size;
+  & * { box-sizing: border-box; }
+  & > header { display: flex; gap: 2px 14px; justify-content: space-between; align-items: baseline; flex-wrap: wrap; }
+  & h2 { font-size: 20px; line-height: 1.45; font-weight: 670; margin: 0; }
+  & h3 { font-size: 16px; line-height: 1.5; margin: 20px 0 8px; font-weight: 650; }
+  & p { margin: 7px 0 12px; }
+  & :is(.context,dt) { font-size: 13px; color: var(--quiet); }
+  & code { font: 13px/1.58 'Cascadia Mono',Consolas,monospace; overflow-wrap: anywhere; }
+  & .bad { color: var(--bad); }
+  & .warn { color: light-dark(#8a5712,#ffcf83); }
+  & .good { color: light-dark(#147254,#83dfc2); }
+  & details { border-bottom: 1px solid var(--edge); padding: 0 2px; }
+  & details:first-of-type { border-top: 1px solid var(--edge); }
+  & summary { list-style: none; display: flex; align-items: baseline; gap: 12px; padding: 11px 0; }
+  & summary::-webkit-details-marker { display: none; }
+  & summary::after { content: ''; width: 7px; height: 7px; transform: translateY(-3px) rotate(45deg);
+    border-right: 1.5px solid var(--quiet); border-bottom: 1.5px solid var(--quiet);
+    flex-shrink: 0; margin-inline: 3px; transition: transform .16s ease; }
+  & details[open] > summary::after { transform: rotate(225deg); }
+  & summary:hover b, & a { color: var(--link); }
+  & summary b { flex: 1; font-weight: 600; }
+  & summary strong { font-weight: 620; white-space: nowrap; font-size: 13px; }
+  & .atlas-check { margin: 0 0 16px 47px; }
+  & dl { display: grid; gap: 6px 15px; grid-template-columns: minmax(3em, max-content) minmax(0,1fr); margin: 0; align-items: baseline; }
+  & dt { max-width: min(25cqw,140px); }
+  & dd { margin: 0; white-space: pre-wrap; }
+  & .atlas-trace { border-left: 3px solid light-dark(#eea8ad,#905161); padding-left: 13px; margin-top: 15px; }
+  & .atlas-trace b { color: var(--bad); }
+  & .atlas-gallery { display: flex; gap: 10px; margin-top: 11px; flex-wrap: wrap; }
+  & .atlas-gallery > button { flex: 1 1 164px; min-width: 0; text-align: left; background: transparent; border: none;
+    padding: 0; color: var(--link); font: inherit; font-size: 13px; }
+  & .atlas-gallery > button img { width: 100%; display: block; border-radius: 8px; border: 1px solid var(--edge);
+    margin-bottom: 4px; max-height: 200px; object-position: left; object-fit: contain; background: white; }
+  & .atlas-gallery > button:hover img { border-color: var(--link); }
+  & dialog { color: var(--ink); background: light-dark(white,#161b23); padding: 12px; border: 1px solid var(--edge);
+    border-radius: 14px; max-width: min(96vw,1050px); max-height: 95dvh; margin: auto; }
+  & dialog::backdrop { background: #0c192ea8; }
+  & dialog img { display: block; margin: 10px auto; max-width: 100%; max-height: 70dvh; object-fit: contain; }
+  & dialog :is(header,footer) { display: flex; align-items: center; justify-content: space-between; gap: 9px; }
+  & dialog a { margin-left: auto; font-size: 13px; flex-shrink: 0; }
+  & dialog button { color: inherit; background: transparent; border: 1px solid var(--edge); font: inherit;
+    border-radius: 8px; min-height: 35px; padding: 5px 12px; flex-shrink: 0; }
+  & :is(summary,button) { cursor: pointer; touch-action: manipulation; }
+  & button:disabled { opacity: .55; cursor: default; }
+  & :focus-visible { outline: 2px solid var(--link); outline-offset: 3px; }
+  @container atlas-result (max-width: 520px) {
+    & .atlas-check { margin-left: 0; }
+    & summary { gap: 7px; }
+    & summary code { font-size: 12px; }
+    & dl { gap: 6px 10px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    & summary::after { transition: none; }
+  }
+}

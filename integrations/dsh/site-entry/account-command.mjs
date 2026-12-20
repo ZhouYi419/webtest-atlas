@@ -76,6 +76,16 @@ function uncertainBoundary(value) {
 // 只定位敏感值。带标签的字段和独立联系方式都按原位置替换，不移动相邻的否定、问题或任务。
 function maskCredentials(text) {
   const fields = {}
+  // 本机卡的“用账号 2 密码登录”是选择编号。仅在没有其他私密输入时保留原句，
+  // 有口令或其他凭据就按原文解析，短数字用户名仍可用引号、冒号或“用户名”明确指定。
+  const selection = /(?:^|(?<=[\s，,；;。！？、]))(?:使用|用|选择|以)账号\s*#?\s*[1-9]\d{0,2}(?=\s*(?:(?:账号密码|密码|验证码)?登[录陆]|的已(?:验证|核实)会话|[,，。；;！？]|$))/gu
+  const remaining = text.replace(selection,' ')
+  if (remaining !== text && !fieldPattern(passwordLabel).test(text)) {
+    if (fieldPattern(identityLabel).test(remaining) || text.match(contact)) {
+      return {reason:'一条消息只能带一个账号，请分开发送。'}
+    }
+    if (!hasPrivateInput(remaining)) return {fields,masked:text}
+  }
   let masked = text
   for (const [label,key,marker] of [[identityLabel,'identifier','〔本机账号〕'],[passwordLabel,'password','〔本机密码〕']]) {
     const hits = [...masked.matchAll(fieldPattern(label))]
@@ -124,7 +134,12 @@ export function prepareComposerText(text) {
   if (Object.values(fields).some(value => masked.includes(value))) {
     return {reason:'公开部分重复出现了本次账号或密码，请移除后再发送。'}
   }
-  if (addresses.length) fields.entry_url = addresses[0]
+  if (addresses.length) {
+    // 先对完整网址检查临时参数，再去掉成对的中文外括号。路径自身的括号不能截断。
+    const address = addresses[0]
+    const before = masked.slice(0,masked.indexOf(address))
+    fields.entry_url = /（[^（）]*$/u.test(before) && !address.includes('（') ? address.split('）',1)[0] : address
+  }
   const environment = fields.password && credentialEnvironment(masked.replace(urlToken,' '))
   if (environment) fields.environment = environment
   return {...fields, publicText:masked}

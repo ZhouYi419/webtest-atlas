@@ -46,11 +46,16 @@ def private_origin(url):
     return source if source.startswith("https://") or _loopback(source) else ""
 
 
+def private_pair(source, target):
+    """核对两个不同来源的传输边界。仅判定是否可交给本机确认，不授予登录或业务权限。"""
+    return bool(source and target and source != target and source == private_origin(source)
+                and target == private_origin(target) and source.split(":")[0] == target.split(":")[0]
+                and _loopback(source) == _loopback(target))
+
+
 def _rule(deployment, source, target, purpose):
     """授权只接受规范来源，拒绝带路径、通配符、查询参数或隐式协议转换的值。"""
-    if (not deployment or purpose not in ("login", "issue") or not source or not target or source == target
-            or source != private_origin(source) or target != private_origin(target)
-            or source.split(":")[0] != target.split(":")[0] or _loopback(source) != _loopback(target)):
+    if not deployment or purpose not in ("login", "issue") or not private_pair(source, target):
         raise ValueError("请核对部署、登录页来源、接收方来源和用途。")
     return dict(deployment=deployment, source=source, target=target, purpose=purpose)
 

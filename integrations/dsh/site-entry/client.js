@@ -283,19 +283,29 @@ window.__ModuleLoader__.load({
         return data.receivers
       }
       useEffect(() => {
-        let live = true
-        request().then(items=>{ if (live) setRules(items) }).catch(()=> {
-          if (live) setStatus('暂时无法读取本机授权。')
-        })
-        return () => { live = false }
+        let generation = 0
+        // 跨会话沿用授权时不会再次挂载卡片。报告登记完成后，从当前会话重新取可撤销的范围。
+        function refresh(event) {
+          if (event && event.detail !== id) return
+          const version = ++generation
+          request().then(items=>{ if (version === generation) setRules(items) }).catch(()=> {
+            if (version === generation) setStatus('暂时无法读取本机授权。')
+          })
+        }
+        refresh()
+        window.addEventListener('atlas-access-updated',refresh)
+        return () => {
+          ++generation
+          window.removeEventListener('atlas-access-updated',refresh)
+        }
       },[id])
-      // 撤销不影响已有会话。处理后把键盘焦点移回列表说明。
+      // 撤销只影响后续授权，处理后把键盘焦点移回列表说明。
       async function revoke(rule) {
         if (busy) return
         setBusy(true)
         try {
           setRules(await request(rule.id))
-          setStatus('已撤销，已有登录会话不受影响。')
+          setStatus(rule.purpose === 'test_changes' ? '已撤销，后续修改需重新确认。已开始的恢复会继续。' : '已撤销，已有登录会话不受影响。')
           summary.current?.focus()
         } catch { setStatus('未能撤销，请重试。') }
         finally { setBusy(false) }
@@ -303,16 +313,18 @@ window.__ModuleLoader__.load({
       if (!rules.length && !status) return null
       return createElement('div',{'data-atlas-receivers':''},
         rules.length > 0 && createElement('details',{},
-          createElement('summary',{ref:summary},'登录授权（' + rules.length + '）'),
+          createElement('summary',{ref:summary},(rules.some(r=>r.purpose==='test_changes') ? '本机授权（' : '登录授权（') + rules.length + '）'),
           rules.map(rule=>createElement('div',{key:rule.id},
-            createElement('div',{},rule.environment + ' · ' + (rule.purpose === 'issue' ? '发送验证码' : '登录'),
+            createElement('div',{},rule.environment + ' · ' + (rule.purpose === 'test_changes'
+                ? rule.module + ' · ' + rule.object + ' · ' + rule.fields.join('、')
+                : rule.purpose === 'issue' ? '发送验证码' : '登录'),
               createElement('code',{dir:'ltr'},rule.source + ' → ' + rule.target)),
             createElement('button',{type:'button',disabled:busy,onClick:()=>revoke(rule)},'撤销授权')))),
         status && createElement('output',{role:'status'},status,
           createElement('button',{type:'button',onClick:()=>setStatus('')},'关闭')))
     }
 
-    // 输入框上方只显示当前会话的本机卡或任务通知，空闲时不占位。
+    // 输入框上方只显示当前会话的本机卡或任务通知，短屏为顶栏和输入区保留空间。
     function SiteEntryHint({ sessionId, session, sendReceipt }) {
       const id = sessionId ?? session?.sessionId
       const frame = useRef(null)
@@ -320,6 +332,7 @@ window.__ModuleLoader__.load({
       const lastCompletion = useRef(0)
       const [card, setCard] = useState(null)
       const [height, setHeight] = useState(200)
+      const [scopeCard,setScopeCard] = useState(false)
       const [notice, setNotice] = useState('')
       useEffect(() => {
         if (!id) return
@@ -350,7 +363,8 @@ window.__ModuleLoader__.load({
           if (event.origin !== location.origin || !frame.current || event.source !== frame.current.contentWindow
               || card?.session !== id || event.data?.run !== card.run) return
           if (event.data.type === 'atlas-detail-size' && Number.isInteger(event.data.height)) {
-            setHeight(Math.max(80, Math.min(680, event.data.height)))
+            setScopeCard(event.data.testing === true)
+            setHeight(Math.max(event.data.testing === true ? 270 : 80, Math.min(680, event.data.height)))
             return
           }
           // 本地提交返回前保留当前 iframe；其他标签页结束的旧任务则正常随轮询关闭。
@@ -373,9 +387,9 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('message', completed)
       }, [id, card?.run, card?.session])
       if (card?.session === id && card?.run) return createElement('iframe', {
-        key:card.run + '-' + card.revision, ref:frame, title:'当前站点的本机登录卡',
+        key:card.run + '-' + card.revision, ref:frame, title:'当前站点的本机确认卡',
         src:'/atlas-private/card#' + new URLSearchParams({session:id,run:card.run}),
-        style:{width:'100%',height:height+'px',maxHeight:'min(78dvh, 680px)',border:0,colorScheme:'inherit'},
+        style:{width:'100%',height:height+'px',maxHeight:scopeCard ? 'min(73dvh, max(205px, 100dvh - 232px), 680px)' : 'min(78dvh, 680px)',border:0,colorScheme:'inherit'},
       })
       if (!notice) return id ? createElement(ReceiverAccess,{key:id,id}) : null
       return createElement('div', {
@@ -387,10 +401,145 @@ window.__ModuleLoader__.load({
       }, notice)
     }
 
+    // 原回复持有的开场序号决定证据位置，浏览器只按数字序号取图，不接收本机路径。
+    async function reportRequest(body, signal) {
+      const response = await fetch('/atlas-private/input',{method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify(body),cache:'no-store',signal})
+      if (!response.ok) throw new Error('本机证据暂不可用')
+      return response
+    }
+
+    // 只在用例展开后读取现场。离开会话或折叠时回收临时地址，失败的图片仍保留原步骤说明。
+    function EvidenceGallery({session,turn,run,number,captions}) {
+      const [items,setItems] = useState([])
+      const [position,setPosition] = useState(0)
+      const [attempt,retry] = useState(0)
+      const viewer = useRef(null)
+      useEffect(() => {
+        const controller = new AbortController()
+        const urls = []
+        setItems([])
+        // 图片依照证据顺序定位，返回顺序不影响标题对应关系。
+        async function readPhoto(caption,index) {
+          try {
+            const response = await reportRequest({action:'report_image',session,turn,run,number,index}, controller.signal)
+            const image = await response.blob()
+            if (controller.signal.aborted) return
+            if (image.type !== 'image/png') throw new Error()
+            const url = URL.createObjectURL(image)
+            urls.push(url)
+            setItems(old=>Object.assign([...old],{[index]:{caption,url}}))
+          } catch {
+            if (!controller.signal.aborted) setItems(old=>Object.assign([...old],{[index]:{caption,failed:true}}))
+          }
+        }
+        captions.forEach(readPhoto)
+        return () => {
+          controller.abort()
+          for (const url of urls) URL.revokeObjectURL(url)
+        }
+      },[session,turn,run,number,captions,attempt])
+      const file = items[position]
+      const available = items.filter(item=>item?.url)
+      // 跳过不可读取的文件，方向键和可见按钮共用同一翻页顺序。
+      function move(direction) {
+        if (available.length < 2) return
+        const next = (available.indexOf(file) + direction + available.length) % available.length
+        setPosition(items.indexOf(available[next]))
+      }
+      // 原生模态框保留 Esc、焦点约束和关闭后的焦点恢复。
+      function open(index) {
+        setPosition(index)
+        viewer.current.showModal()
+      }
+      return createElement('div',{className:'atlas-gallery'},
+        captions.map((caption,i)=>createElement('button',{key:i,type:'button',disabled:!items[i],
+          onClick:()=>items[i]?.failed ? retry(n=>n+1) : open(i)},
+          items[i]?.url && createElement('img',{src:items[i].url,alt:'用例 '+number+' · '+caption}),
+          caption, !items[i] ? ' · 加载中…' : items[i].failed ? ' · 缺图，重试' : '')),
+        createElement('dialog',{ref:viewer,'aria-label':'查看测试现场',onKeyDown:event=>{
+          if(event.key==='ArrowLeft') move(-1)
+          if(event.key==='ArrowRight') move(1)
+        }}, file?.url && createElement('header',{},createElement('b',{},file.caption),
+          createElement('a',{href:file.url,target:'_blank',rel:'noopener noreferrer'},'查看原图'),
+          createElement('button',{type:'button',onClick:()=>viewer.current.close()},'关闭')),
+        file?.url && createElement('img',{src:file.url,alt:file.caption}),
+        available.length>1 && createElement('footer',{},createElement('button',{type:'button',onClick:()=>move(-1)},'上一张'),
+          (available.indexOf(file)+1)+' / '+available.length,createElement('button',{type:'button',onClick:()=>move(1)},'下一张'))))
+    }
+
+    // 每项展示真实预期和实际结果。断言失败、报错、阻塞或恢复异常时默认展开。
+    function ResultCase({row,problem,session,turn,run}) {
+      const critical = ['failed','conflict','pending'].includes(row.recovery)
+      const [open,setOpen] = useState(critical || ['failed','error','blocked'].includes(row.verdict))
+      const status = row.verdict === 'failed' || row.verdict === 'error' ? 'bad' : row.verdict === 'passed' ? 'good' : 'warn'
+      const facts = [['预期',row.expected],['实际',row.actual],['依据',row.basis],
+        ['步骤',[row.operation_step,row.step].filter(Boolean).join(' → ')],...row.evidence]
+      return createElement('details',{open,onToggle:event=>setOpen(event.currentTarget.open)},
+        createElement('summary',{},createElement('code',{},'TC'+String(row.number).padStart(2,'0')),
+          createElement('b',{},row.title),createElement('strong',{className:status},row.label),
+          critical && createElement('strong',{className:'warn'},'恢复待核实')),
+        open && createElement('div',{className:'atlas-check'},
+          createElement('dl',{},facts.filter(([,v])=>v).flatMap(([key,value],i)=>[
+            createElement('dt',{key:'k'+i},key),createElement('dd',{key:'v'+i},value)])),
+          problem && createElement('div',{className:'atlas-trace'},
+            createElement('b',{},problem.id+'　'+problem.title),
+            createElement('p',{className:'context'},'建议严重程度'+problem.severity+' · 观察到 '+problem.occurrences+' 次 · '+problem.precondition)),
+          row.images?.length > 0 && createElement(EvidenceGallery,{session,turn,run,number:row.number,captions:row.images}),
+          row.image_note && createElement('p',{className:'context'},row.image_note)))
+    }
+
+    // 以实际步骤、问题和数据恢复状态组织一条原生会话结果，内容全部以纯文本交给 React。
+    function ResultReport({session,turn,report}) {
+      const info = report.overview
+      return createElement('section',{'data-atlas-report':report.run,'aria-label':report.module+'测试结果'},
+        createElement('header',{},createElement('h2',{},report.module),createElement('strong',{},info.summary)),
+        createElement('p',{className:'context'},[report.environment,
+          info.display_count > 0 && '展示 '+info.display_count+' 项',
+          info.exercise_count > 0 && '实际操作 '+info.exercise_count+' 项'].filter(Boolean).join(' · ')),
+        createElement('p',{className:'context'},info.path.join(' → ')),
+        info.validation?.length > 0 && createElement('p',{className:'context'},info.validation.join('。')),
+        info.notes.length > 0 && createElement('p',{className:'warn'},info.notes.join('。')),
+        report.rows.length > 0 ? createElement('h3',{},'测试用例') : createElement('p',{},'没有已登记的测试用例。'),
+        report.rows.map(row=>createElement(ResultCase,{key:row.number,row,run:report.run,session,turn,
+          problem:info.issues.find(bug=>bug.case===row.number)})),
+        createElement('h3',{},'未覆盖与数据恢复'),
+        info.uncovered.length > 0 && createElement('p',{},info.uncovered.join('、')),
+        createElement('p',{},(report.active ? '用例 '+report.active+' · ' : '')+(report.recovery || '没有已登记的业务修改。')),
+        createElement('p',{className:'context'},'运行号　',createElement('code',{},report.run)))
+    }
+
+    // 只给已结束且宿主核实过工具回执的轮次提供报告。切换对话后丢弃原会话的迟到响应。
+    function ResultTail({id,turn}) {
+      const seq = turn?.start?.seq
+      const ready = turn?.status === 'closed'
+      const [state,setState] = useState(null)
+      useEffect(()=>{
+        if (!ready || !id || !Number.isSafeInteger(seq)) return
+        const controller = new AbortController()
+        reportRequest({action:'reports',session:id,turn:seq},controller.signal)
+          .then(response=>response.json()).then(data=>{
+            if (!controller.signal.aborted && data.reports?.length) {
+              setState({id,seq,reports:data.reports})
+              if (data.reports.some(r=>r.reused_access)) {
+                window.dispatchEvent(new CustomEvent('atlas-access-updated',{detail:id}))
+              }
+            }
+          }).catch(()=>{ /* 普通对话无报告，离线时仍可阅读已保存的文字结论。 */ })
+        return ()=>controller.abort()
+      },[id,seq,ready])
+      if (!ready || state?.id !== id || state?.seq !== seq) return null
+      return state.reports.map(report=>createElement(ResultReport,{key:report.run,session:id,turn:seq,report}))
+    }
+
     return {
       inject: ['slots', 'sessions', 'conversation'],
       // 插槽出现时注册，其他会话组件继续使用宿主原有的编辑和发送逻辑。
       apply(ctx) {
+        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+          name:'conversation.chat.turnTail',id:'atlas-test-report',order:10,
+          inject:id=>({id}),
+        }, ResultTail))
         ctx.slots.inject('conversation.composer', () => ctx.slots.register({
           name:'conversation.composer',priority:-1,select:selectAtlasQuestion,
         }, AtlasQuestionSlot))

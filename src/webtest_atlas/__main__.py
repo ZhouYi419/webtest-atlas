@@ -13,9 +13,10 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
 
 from .browser import PageFailure, read_page
-from . import browser_tasks, query_knowledge
+from . import browser_tasks, query_knowledge, query_testing
 from .agent_browser import BrowserTaskError
 from .agent_transport import ControlDenied
+from .functional_plan import FunctionalSpec
 from .site_config import SiteConfigError
 from .landing import canonical_entry, read_landing
 from .login import start_login
@@ -199,10 +200,10 @@ async def atlas_start_task(url: str | None = None, site_name: str | None = None,
                            login_method: Literal["password", "verification_code"] | None = None,
                            account_label: str | None = None, account_ref: str | None = None,
                            deployment_id: str | None = None, all_sites: bool = False, site_names: list[str] | None = None,
-                           mode: Literal["task", "explore"] = "task", goal: str | None = None,
+                           mode: Literal["task", "explore", "test"] = "task", goal: str | None = None,
                            max_steps: int | None = None, max_seconds: int | None = None,
                            resume_run_id: str | None = None) -> dict:
-    """沿确认的部署和账号开始。探索传 mode=explore，goal 写模块或业务目标并省略本次编号。具体查询也用 goal 按目标检索方法。预算未指定则沿用本机配置。继续已停止、中断或到期的探索仅传 mode=explore 和原 resume_run_id，按原部署和登录要求重新核实。只给环境可返回站点候选。明确登录传 login=true，方式明确时传 password 或 verification_code。account_label 只传真人点名的公开别名。previous_run_id 可沿用原部署。"""
+    """按部署和账号开始。测页面查询或只读核对表单展示用 mode=test，了解模块用 explore，查一条用 task。goal 写模块和操作，省略本次编号。测试和探索可指定预算。续查探索仅传 mode=explore 和原 resume_run_id。明确登录传 login=true，方式明确时传 password 或 verification_code。account_label 只传点名的公开别名。previous_run_id 可沿用原部署。"""
     if login_method and not login:
         return {"status": "blocked", "reason": "指定登录方式时需要同时指定 login=true。"}
     try:
@@ -226,15 +227,19 @@ async def atlas_browser_step(run_id: str, action: str, ref: str | None = None, v
                              password_ref: str | None = None, environment: str | None = None,
                              method_refs: dict[Literal["password", "verification_code"], str] | None = None,
                              code_refs: list[str] | None = None, discovery: Discovery | None = None,
-                             method_id: str | None = None) -> dict:
-    """操作当前页面。use_method 传本次知识中选中的 method_id。checkpoint 传 discovery，走通查询立即保存 verified（method 写导航、条件和结果读法），看到入口用 observed，明确缺权用 denied，待确认用 pending。探索完成用 finish_exploration，用户要求停止用 stop_exploration。常规操作用实际快照引用。悬停展开菜单用 hover，滑块用 set_slider，图注图片用 click。加载用 observe。用户回复后可 continue_render 或 cancel_render。choose_login 确定方式及账号，credentials 指明身份字段。账号格式错误用 correct_account，密码被拒用 retry_credentials，两者传错误原文 value 和当前 username_ref、password_ref。submit_login 用当前实际登录按钮 ref 提交本次表单，send_code 在标准验证码框旁首次发码，request_code 开本机卡接收验证码，confirm_login 核对受保护页面原文。"""
+                             method_id: str | None = None, plan: query_testing.TestPlan | None = None,
+                             scenario: int | None = None, issue: Literal["blocked", "error", "undetermined"] | None = None,
+                             capture: bool = False, functional: FunctionalSpec | None = None) -> dict:
+    """操作当前页面。测试业务功能优先 plan_function 传 functional={module:当前模块}。按页面证据可指定 fields、exclude、submit、autosave、conversation、depth，测试执行端将自动设计用例、开本机授权卡、合成数据、验证并恢复。只读展示才用 plan_tests 的 plan 按 query_view.form_controls 标签登记 kind=form、field、control，不传 conditions。check_test 不传 scenario 核对全部待办，不要代为写入。列表实际查询后逐一 check_test 传 scenario 序号（从 1 开始），仅受阻或未判定时传 issue 和 value 原因，成功要截图传 capture=true。最后 finish_tests，展示 test.report_text 及异常。真人要求停止测试时 stop_tests。use_method 传本次知识中选中的 method_id。checkpoint 传 discovery，走通查询立即保存 verified（method 写导航、条件和结果读法），看到入口用 observed，明确缺权用 denied，待确认用 pending。探索完成用 finish_exploration，用户要求停止用 stop_exploration。常规操作用实际快照引用。悬停展开菜单用 hover，滑块用 set_slider，图注图片用 click。加载用 observe。用户回复后可 continue_render 或 cancel_render。choose_login 确定方式及账号，credentials 指明身份字段。账号格式错误用 correct_account，密码被拒用 retry_credentials，两者传错误原文 value 和当前 username_ref、password_ref。submit_login 用当前实际登录按钮 ref 提交本次表单，send_code 在标准验证码框旁首次发码，request_code 开本机卡接收验证码，confirm_login 核对受保护页面原文。"""
     try:
         environment = environment_label(environment)
     except ValueError as exc:
         return {"status": "blocked", "reason": str(exc)}
     return await browser_call(browser_tasks.step_task, run_id, action, ref, value, tab, username_ref, password_ref,
                               environment, method_refs=method_refs, code_refs=code_refs,
-                              discovery=discovery.model_dump() if discovery else None, method_id=method_id)
+                              discovery=discovery.model_dump() if discovery else None, method_id=method_id,
+                              plan=plan.model_dump() if plan else None, scenario=scenario, issue=issue, capture=capture,
+                              functional=functional.model_dump() if functional else None)
 
 
 @mcp.tool()
@@ -250,30 +255,51 @@ async def atlas_finish_task(run_id: str, outcome: str, evidence: str | list[str]
 @mcp.tool()
 def atlas_project_knowledge(run_id: str, action: Literal["view", "export", "remember_expectation"] = "view",
                             goal: str | None = None, offset: int = 0, module: str | None = None,
-                            operation: str | None = None, expectation: str | None = None) -> dict:
-    """在已经确认的浏览器运行范围内查看或分页导出脱敏知识。仅用户明确要求记忆或纠正规则时，传 remember_expectation、所属模块、操作、用户预期原文。"""
+                            operation: str | None = None, expectation: str | None = None,
+                            rule: query_testing.QueryRule | None = None, temporary: bool = False,
+                            replace_revision: int | None = None, recheck_step: int | None = None) -> dict:
+    """查看或分页导出原运行范围内的知识。明确业务预期用 remember_expectation，传 module、operation、expectation 用户原文和 rule。仅本次传 temporary，更正传 replace_revision，补判传原结果 recheck_step。"""
     try:
         run = str(UUID(run_id))
         if offset < 0 or (goal is not None and not 1 <= len(goal.strip()) <= 160):
             raise ValueError("请提供有效的知识目标或分页位置。")
         store = open_store()
         with store._transaction(mode="rw" if action == "remember_expectation" else "ro") as db:
-            scope = db.execute("""SELECT t.deployment_id,d.environment,t.authenticated,t.account_id,s.site_name
-                FROM browser_tasks t JOIN deployments d USING(deployment_id)
+            scope = db.execute("""SELECT t.deployment_id,d.environment,t.authenticated,t.account_id,s.site_name,r.kind
+                FROM browser_tasks t JOIN deployments d USING(deployment_id) JOIN runs r USING(run_id)
                 LEFT JOIN site_entries s USING(deployment_id) WHERE t.run_id=?""", (run,)).fetchone()
             if scope is None:
                 return {"status": "not_found", "reason": "找不到对应的浏览器任务。请核对运行号。"}
             deployment = scope["deployment_id"]
             account = scope["account_id"] if scope["authenticated"] else None
             if action == "remember_expectation":
-                if not module or not operation or not expectation or (scope["account_id"] and not account):
+                if (not module or not operation or not expectation or (scope["account_id"] and not account)
+                        or rule and scope["kind"] == "login" and not account):
                     return {"status": "blocked", "reason": "请先核实运行身份，并提供模块、操作和用户明确给出的预期。"}
+                if (temporary or recheck_step is not None) and not rule or temporary and replace_revision is not None:
+                    raise SiteConfigError("仅本次和补判需要结构化规则，仅本次不能修订长期规则。")
+                if rule:
+                    query_testing.verify_rule_scope(db, run, module, operation)
                 now = _utc_now()
-                source_step = store._step(db, run, "read", "已记录用户在对话中提供的业务预期。", now)
-                revision = query_knowledge.record_expectation(db, deployment_id=deployment, account_id=account,
-                    module=module, operation=operation, expectation=expectation, source_run=run,
-                    source_step=source_step, recorded_at=now)
-                return {"status": "saved", "run_id": run, "revision": revision, "source_step": source_step}
+                detail = "已接收仅本次使用的预期。" if temporary else "已记录用户在对话中提供的业务预期。"
+                source_step = store._step(db, run, "read", detail, now)
+                structured = query_knowledge.validated_rule(rule.model_dump(), expectation) if rule else None
+                revision = None
+                if not temporary:
+                    revision = query_knowledge.record_expectation(db, deployment_id=deployment, account_id=account,
+                        module=module, operation=operation, expectation=expectation, source_run=run,
+                        source_step=source_step, recorded_at=now, rule=structured, replace_revision=replace_revision)
+                response = {"status": "temporary" if temporary else "saved", "run_id": run, "revision": revision,
+                            "source_step": source_step}
+                if temporary or recheck_step is not None:
+                    entry = {"rule": structured, "scope": "temporary" if temporary else "selected_account" if account else "public",
+                             "source_run": run, "source_step": source_step, "revision": revision,
+                             "expectation": query_knowledge.public_text(expectation)}
+                    supplement = query_testing.apply_rule(store, db, run, module, operation, entry, temporary=temporary,
+                                                          recheck_step=recheck_step)
+                    if supplement:
+                        response["assessment"] = supplement
+                return response
             export = query_knowledge.export_methods(db, deployment, account, goal, offset=offset)
             return {"status": "exported" if action == "export" else "read", "run_id": run,
                     "site_name": scope["site_name"], "environment": scope["environment"], **export}
@@ -317,7 +343,7 @@ async def login_site() -> dict:
 
 @mcp.tool()
 def get_run(run_id: str) -> dict:
-    """按完整运行 ID 查询已保存的结果及步骤，可在新的对话中使用。"""
+    """按完整运行 ID 读取 test.report_text 实测链路、逐项预期和实际结果及证据步骤，不重访被测站点。"""
     try:
         key = str(UUID(run_id.strip()))
     except ValueError:
@@ -325,7 +351,7 @@ def get_run(run_id: str) -> dict:
     try:
         store = open_store()
         record = store.get(key)
-        if record and record.get("exploration") and not record["finished_at"]:
+        if record and (record.get("exploration") or record.get("test")) and not record["finished_at"]:
             # 先由历史查询收尾中断，再处理已经不能受理的待办。
             record = browser_tasks.pending_stop(store, key) or record
     except RunStoreVersionError as exc:

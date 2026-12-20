@@ -16,4 +16,6 @@ def restore_driver_options() -> None:
 
 if __name__ == "__main__":
     restore_driver_options()
+    # 仅 DSH 启动的工具要求会话接收浏览器，独立 MCP 客户端没有本机守卫的绑定回执。
+    os.environ["WEBTEST_ATLAS_DSH_BINDING"] = "1"
     runpy.run_module("webtest_atlas", run_name="__main__")

@@ -19,6 +19,17 @@ body.atlas-frame {
 
 html:has(> .atlas-frame) { scroll-padding-block: 7px; }
 .atlas-frame > .atlas-card { max-width: 746px; margin: auto; }
+.atlas-frame > .scope-card {
+  display: flex; flex-direction: column; max-height: calc(100dvh - 8px);
+  & form { display: grid; min-height: 0; grid-template-rows: minmax(0,1fr) auto; }
+  & .card-head, & .card-footer { flex-shrink: 0; }
+  & .card-body { overflow: auto; overscroll-behavior: contain; }
+  @media(max-height:355px) {
+    & .card-head { padding-block: 9px; }
+    & .card-body { padding-block: 8px; }
+    & .card-context { gap: 1px 5px; }
+  }
+}
 
 .atlas-card {
   --card-ink: light-dark(#172335, #edf1fa);
@@ -126,6 +137,19 @@ html:has(> .atlas-frame) { scroll-padding-block: 7px; }
   & :is(.quiet, .link-button):disabled { opacity: .58; }
 
   &.receiver-card {
+    & #test-scope { line-height: 1.55; font-size: 14px; overflow-wrap: anywhere; }
+    & #test-scope dd { font: inherit; margin: 0; }
+    & #test-scope code { font-size: .92em; unicode-bidi: isolate; }
+    & #test-scope summary { cursor: pointer; color: var(--card-accent-ink); margin-top: 4px; font-size: 13px; }
+    & #test-scope ol { color: var(--card-muted); font-size: 13px; padding-inline-start: 20px; margin: 5px 0; }
+    & #test-note { margin: 12px 0 0; color: var(--card-muted); font-size: 13px; }
+    & #test-note:empty { display: none; }
+    @media(max-height:355px) {
+      & #test-scope { font-size: 13px; line-height: 1.43; }
+      & #test-scope .receiver-route { gap: 4px 10px; }
+      & #test-scope summary { margin-top: 1px; }
+      & #test-note { margin-top: 5px; font-size: 12px; }
+    }
     & .card-emblem { display: grid; place-items: center; }
     & .receiver-route { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 7px 18px; align-items: baseline; margin: 0; }
     & dt, & #receiver-note { color: var(--card-muted); font-size: 13px; }

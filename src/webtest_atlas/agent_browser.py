@@ -16,14 +16,16 @@ from playwright.sync_api import Error, TimeoutError as PlaywrightTimeout, sync_p
 
 from .action_completion import wait_action, watch_action
 from .agent_transport import BrowserTaskError, ControlDenied, call_worker, launch_worker, serve
+from .static_assets import StaticAssets
 from .auth_receivers import can_request, origin as _origin, permits, private_origin
 from .browser_controls import (
-    AGREEMENT_LABEL, AGREEMENT_STATE, BIND_LOGIN, CONTROL_INFO, PANEL_METHOD, auth_entry, check_submit, check_write,
+    AGREEMENT_LABEL, AGREEMENT_STATE, BIND_LOGIN, CONTROL_INFO, FORM_NATIVE, PANEL_METHOD, auth_entry, check_submit, check_write,
     labels, read_access, unsafe_login_label, write_target,
 )
 from .business_slider import SLIDER_UNAVAILABLE, set_slider
 from .human_verification import BIND_VERIFICATION, FIND_VERIFICATION, FRAME_DESCRIPTION
 from .captioned_image import bind_captioned_image, current_captioned_image
+from .query_page import evidence_image, observe_query, redact_observation
 
 
 _STALE = "页面或控件已经变化，请重新观察当前页面，再按新的控件引用继续。"
@@ -137,6 +139,28 @@ _RENDER_SIGNAL = r"""() => {
         for (const el of root.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
     }
     return {signal, scripted, scoped:!!scoped, status:performance.getEntriesByType('navigation')[0]?.responseStatus || 0};
+}"""
+
+# 登录后工作台可能只挂载了公共导航。要求入口本身能命中鼠标，不接受空侧栏、装饰图或被遮挡的按钮。
+_LANDING_NAVIGATION = r"""() => {
+    const visible = el => el.getClientRects().length &&
+        el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
+    if ([...document.querySelectorAll('input[type=password],input[autocomplete~=one-time-code],dialog[open],[aria-modal=true]')]
+        .some(visible)) return false;
+    const shell = 'nav,aside,header,[role=navigation],[role=complementary],[role=banner]';
+    const targets = 'a[href],button,[role=button],[role=menuitem],[aria-haspopup],img[alt],[role=img][aria-label]';
+    for (const zone of document.querySelectorAll(shell)) {
+        if (zone.closest('main,[role=main]') || !visible(zone)) continue;
+        for (const el of zone.querySelectorAll(targets)) {
+            if (!visible(el) || el.closest('form,[inert],[aria-hidden=true],[aria-disabled=true],:disabled')) continue;
+            if (el.matches('img,[role=img]') && getComputedStyle(el).cursor !== 'pointer') continue;
+            if (!(el.getAttribute('aria-label') || el.alt || el.innerText || '').trim()) continue;
+            const b = el.getBoundingClientRect();
+            const hit = document.elementFromPoint(b.x+b.width/2,b.y+b.height/2);
+            if (hit && el.contains(hit)) return true;
+        }
+    }
+    return false;
 }"""
 
 # 仅用固定代码判断模型指认的输入控件用途；不采集表单值，不猜测接收请求的地址。
@@ -311,24 +335,43 @@ class _Session:
         self.authentication_action = False
         self.business_redirect = None
         self.business_navigation_error = None
+        self.reentry_url = None
         # 只在当前操作中核对控件声明的导航地址和收到的候选，不保留查询参数、头或正文。
         self.action_requests = None
         self.action_document = None
+        self.functional_action = None
+        self.functional_trail = []
+        self.record_reads = {}
+        self.navigation_read = None
+        self.assets = None
         # 只在登录动作中按实际请求对象配对响应。动作结束后仅保留脱敏结论。
         self.login_posts = None
         self.last_login_transport = None
+        self.late_login_request = None
         self.receiver_scope = None
         self.receiver_cards = False
         self.pending_receiver = None
         self.approved_receiver = None
         self.activity = None
         self.submission_pending = None
+        self.login_landing = None
         self.guarded_targets = set()
         self.blocked_redirect = False
         self.code_autosubmit = False
 
+    def pump(self):
+        """空闲时让驱动派发异步请求和页面事件。保持原有路由守卫，不切换窗口或主动读取表单。"""
+        page = next((p for p in tuple(self.tabs.values()) if not p.is_closed()), None)
+        if page is not None:
+            try:
+                page.wait_for_timeout(40)
+            except Error:
+                # 使用者可能在等待期间关掉了标签。驱动本身异常则交由工作进程的退出逻辑处理。
+                if not page.is_closed() and self.context.browser.is_connected():
+                    raise
+
     def _guard_redirects(self, frame):
-        """Chromium 原生发送请求并处理 CORS 和 Cookie，在收到重定向时阻止 POST 重放。"""
+        """由 Chromium 使用原连接、CORS 和 Cookie。独立回读不能改址，认证和提交不能随跳转重放。"""
         # 跨站 iframe 可能有独立的 Chromium 网络进程。只给顶层页挂监听会漏掉该框架的重定向。
         # 同进程子框架由父级会话负责，只有驱动明确说明共享时才回到父级，其他错误停止填表。
         owner = frame
@@ -346,9 +389,21 @@ class _Session:
             return
 
         def check_response(event):
-            """Playwright 的路由只拦首跳，在浏览器跟随 307/308 之前停止转发请求体。"""
+            """在浏览器跟随前阻止独立重读改址。写请求不得重放原文，只接受同源无参数回跳。"""
             key = {"requestId": event["requestId"]}
-            if event["request"]["method"] == "POST" and event.get("responseStatusCode") in (307, 308):
+            method, status = event["request"]["method"], event.get("responseStatusCode")
+            if (self.reentry_url and method == "GET" and event.get("resourceType") == "Document"
+                    and event["request"]["url"] == self.reentry_url and status in {301, 302, 303, 307, 308}):
+                self.business_navigation_error = "重进时原地址发生跳转，已在跟随前停止。"
+                session.send("Fetch.failRequest", {**key, "errorReason": "BlockedByClient"})
+                return
+            blocked = status in (307, 308)
+            if self.functional_action and status in (301, 302, 303):
+                locations = [h["value"] for h in event.get("responseHeaders", []) if h["name"].lower() == "location"]
+                target = urljoin(event["request"]["url"], locations[0]) if len(locations) == 1 else ""
+                blocked = (not target or method != "POST" and status != 303 or urlsplit(target).query
+                           or _origin(target) != _origin(self.functional_action.group["url"]) or write_target(target))
+            if method in {"POST", "PUT", "PATCH"} and blocked:
                 self.blocked_redirect = True
                 session.send("Fetch.failRequest", {**key, "errorReason": "BlockedByClient"})
             else:
@@ -439,9 +494,7 @@ class _Session:
                 self.issue_response = self._issue_result(False)
                 self.code_wait_started = monotonic()
             observed = self.observe()
-            report = self._login_report()
-            if not issue:
-                self.last_login_transport = report
+            report = self._login_report() if issue else self._remember_login_report()
             observed["code_transport" if issue else "login_transport"] = report
             observed["performed"] = held["performed"]
             return observed
@@ -458,9 +511,11 @@ class _Session:
         return permits(self.receiver_scope, source, target, purpose)
 
     def _read_route(self, route):
-        """按当前操作核实实际请求。跨来源权限只在认证动作所在的框架内生效。"""
+        """先核实请求与写入边界。仅已放行的同源静态文件可以复用本次任务取得的公开内容。"""
         request = route.request
         method = request.method
+        if self.functional_action is not None and self.functional_action.intercept(route):
+            return
         guarded = self.business_origin and not self.authentication_action and request.is_navigation_request()
         main = False
         if guarded:
@@ -502,9 +557,13 @@ class _Session:
         elif method in {"GET", "HEAD", "OPTIONS"} or allowed_post:
             if allowed_post and not same_origin and self.approved_receiver:
                 self.approved_receiver["used"] = True
-            if main:
+            if (main and method == "GET" and request.url == self.reentry_url
+                    and not request.redirected_from and request.frame.page == self.observed_page):
+                # 独立回读只允许已核实的地址。由当前窗口的响应拦截阻止重定向，复用页面自己的连接。
+                route.continue_()
+            elif main:
                 self._business_document(route)
-            else:
+            elif not self.assets or not self.assets.serve(route):
                 route.continue_()
         else:
             # 模糊控件只可改变当前视图。拦下它实际发出的提交，并把结果交还模型。
@@ -522,6 +581,8 @@ class _Session:
         """只记录本次登录窗口内放行的候选请求的 HTTP 状态，不读取报文或地址。"""
         if self.login_posts and self.login_posts.get(response.request) == "pending":
             self.login_posts[response.request] = response.status
+        elif response.request is self.late_login_request:
+            self.last_login_transport = {"state": "response", "http_status": response.status}
 
     def _login_failure(self, request):
         """浏览器连接失败时保留网络故障标记，不能覆盖 Atlas 自己的拦截原因。"""
@@ -529,6 +590,15 @@ class _Session:
             self.pending_receiver["failed"] = True
         if self.login_posts and self.login_posts.get(request) == "pending":
             self.login_posts[request] = "failed"
+        elif request is self.late_login_request:
+            self.last_login_transport = {"state": "failed"}
+
+    def _remember_login_report(self):
+        """仅保留尚未返回的唯一登录请求用于事件匹配。放行范围仍随原操作关闭，不能用于再次发送。"""
+        report = self._login_report()
+        self.last_login_transport = report
+        self.late_login_request = next(iter(self.login_posts)) if report["state"] == "pending" else None
+        return report
 
     def _login_report(self):
         """给模型和运行步骤提供有限状态，HTTP 成功不代表身份验证成功。"""
@@ -545,9 +615,10 @@ class _Session:
         return {"state": result}
 
     def _business_document(self, route):
-        """复用首读的逐跳校验方式，跨站重定向在跟随前停止，同源跳转用真实目标地址打开。"""
+        """逐跳核对响应。已核实的只读菜单可等待慢文档，跨站重定向仍在跟随前停止。"""
         try:
-            response = route.fetch(max_redirects=0, max_retries=0, timeout=6500)
+            menu = self.navigation_read and self.navigation_read.owns_document(route.request)
+            response = route.fetch(max_redirects=0, max_retries=0, timeout=25000 if menu else 6500)
             try:
                 location = response.headers.get("location")
                 if response.status not in {301, 302, 303, 307, 308} or not location:
@@ -611,21 +682,35 @@ class _Session:
         response = request.response() if matched else None
         if response is None:
             return {"request_state": "pending"}
-        return {"request_state": "verified", "requests": [
+        network = {"request_state": "verified", "requests": [
             {"method": request.method, "path_template": self._request_path(request.url), "status": response.status}]}
+        if self.testing and not self.authentication_action:
+            from .action_evidence import request_proof
+            with suppress(Error):
+                network["proof"] = request_proof(request, self)
+        return network
 
     def _mask_entered_code(self, source, value):
-        """只在本机内存遮盖本人输入的验证码，防止站点在标题或提示中回显原值。"""
+        """交互信号仅取消空白入口的自动重读。验证码只在本机内存中用于回显遮盖。"""
+        if value is None and self.navigation_read:
+            self.navigation_read.interacted()
+            return
         if isinstance(value, str) and 4 <= len(value) <= 32 and _origin(source["frame"].url):
             self.transient_codes.add(value)
             self.secrets.update(_secret_forms((value,)))
 
     def _observe_code_input(self):
-        """记录明确验证码控件的真人输入供脱敏，覆盖分格输入和填写后立即跳转的页面。"""
+        """检测首次交互时不传字段值。仅明确的验证码控件使用原有掩码机制。"""
         binding = "__atlas_mask_" + uuid4().hex
         self.context.expose_binding(binding, self._mask_entered_code)
         self.context.add_init_script("""(() => {
             const mask = window[BINDING], info = FIELD_INFO;
+            let touched = false;
+            for(const type of ['pointerdown','keydown','input','submit']) {
+                document.addEventListener(type, event => {
+                    if (!touched && event.isTrusted) { touched = true; void mask(null); }
+                }, true);
+            }
             document.addEventListener('input', event => {
                 const el = event.composedPath()[0];
                 if (!event.isTrusted || !(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) || !info(el).challenge) return;
@@ -639,7 +724,11 @@ class _Session:
         })()""".replace("BINDING", json.dumps(binding)).replace("FIELD_INFO", _FIELD_INFO))
 
     def _new_tab(self, page):
-        """新窗口有独立编号。业务阶段不让未核实的弹窗夺走正在读取的页面。"""
+        """各窗口独立记录任务编号和测试期间的页面读取，未核实的弹窗不能切换业务窗口。"""
+        if self.testing:
+            from .functional_record import RecordReads
+            self.record_reads[page] = RecordReads(page)
+            page.on("close", lambda: self.record_reads.pop(page, None))
         key = max(self.tabs, default=0) + 1
         self.tabs[key] = page
         if not self.business_origin or _origin(page.url) == self.business_origin:
@@ -715,8 +804,9 @@ class _Session:
             for origin in storage_state.get("origins", []):
                 self.secrets.update(_secret_forms(item.get("value") for item in origin.get("localStorage", [])))
 
-    def start(self, url: str, storage_state: dict | None = None, secrets=(), login_method=None, explore=False) -> dict:
-        """新建当前任务的隔离上下文，可装入已选账号的私有会话。"""
+    def start(self, url: str, storage_state: dict | None = None, secrets=(), login_method=None, explore=False,
+              testing=False) -> dict:
+        """在隔离上下文打开入口。普通登录、探索和测试共用相同的主文档读取及有限恢复。"""
         started = monotonic()
         if self.context is not None or not _origin(url):
             raise BrowserTaskError("请使用 HTTP 或 HTTPS 站点地址启动一个新任务。")
@@ -726,6 +816,7 @@ class _Session:
         if login_method and storage_state is not None:
             raise BrowserTaskError("本次已指定登录方式，请从新的站点登录页面开始。")
         self.login_method = login_method
+        self.testing = testing
         self._mask_identity(storage_state, secrets)
         self.entry_url = url
         driver = self.resources.enter_context(sync_playwright())
@@ -734,7 +825,11 @@ class _Session:
         self.resources.callback(browser.close)
         # 任务开始时可能还不知道是否需要登录，必须在首个页面脚本前确保请求可核对。
         self.context = browser.new_context(storage_state=storage_state, accept_downloads=False, service_workers="block")
+        self.assets = StaticAssets(self.context)
         self.context.route("**/*", self._read_route)
+        if testing:
+            # WebSocket 消息不能经由 HTTP 的逐次字段核验，测试会话不向该通道透传数据。
+            self.context.route_web_socket("**/*", lambda socket: socket.close(code=1008, reason="HTTP actions only"))
         # 方式可能在账号卡内才选定；在站点脚本运行前安装回显脱敏，覆盖原页和随后导航。
         self._observe_code_input()
         self.context.set_default_timeout(4000)
@@ -744,17 +839,42 @@ class _Session:
         self.context.on("response", self._login_response)
         self.context.on("requestfailed", self._login_failure)
         page = self.context.new_page()
-        page.goto(url, wait_until="commit", timeout=25000)
+        from .document_read import NavigationRead
+        self.navigation_read = NavigationRead(self.context)
+        return self._open_entry(page, url, started)
+
+    def _open_entry(self, page, url, started):
+        """首次打开和本机卡选定身份后共用有限的入口读取，不重新发起登录、验证码或业务提交。"""
+        from .document_read import failure_reason, read_document
+        self.navigation_read.page = None
+        try:
+            response, _, retry_reason = read_document(page, url, monotonic() + 25, wait_until="commit")
+        except Error as exc:
+            raise BrowserTaskError(f"打开入口时{failure_reason(exc)}，未开始业务操作。") from None
+        self._watch_entry(page, response, scripts_only=bool(retry_reason))
         budget = min(_WAIT_RENDER_SECONDS, max(0, _START_WORKER_SECONDS - (monotonic() - started)))
-        return self.observe(wait_seconds=budget)
+        observed = self.observe(wait_seconds=budget)
+        if retry_reason:
+            observed["entry_retry"] = retry_reason
+        return observed
+
+    def _watch_entry(self, page, response, *, scripts_only):
+        """连接补读或显式重开后仍需跟踪首屏脚本，不能再次补读主文档连接或重放登录。"""
+        if response and not response.request.redirected_from and response.url == page.url:
+            failed = response.status in {500, 502, 503, 504}
+            if response.status == 200 or failed:
+                # 登录入口只允许针对明确的脚本停滞或断连恢复，不能凭 HTTP 状态推断认证失败。
+                ordinary = (failed and not scripts_only and self.testing and not self.login_method
+                            and not auth_entry(urlsplit(page.url).path))
+                self.navigation_read.begin(page, "", entry=True, bootstrap=not ordinary, scripts_only=scripts_only)
 
     def _render_signal(self, page):
-        """检查主文档和已显示的内嵌页，区分可用内容、加载提示与空壳。"""
+        """区分主内容、登录后可操作的导航和空壳。导航可用不证明登录成功或主区已经加载。"""
         primary = page.main_frame.evaluate(_RENDER_SIGNAL)
         signal = primary["signal"]
         status = primary["status"]
         http_error = 400 <= status <= 599
-        if http_error and not primary["scripted"]:
+        if http_error and not primary["scripted"] and page.evaluate("document.readyState!=='loading'"):
             return "http_error", status
         if signal not in {"interactive", "content"}:
             for frame in page.frames:
@@ -783,6 +903,12 @@ class _Session:
                     signal = inner
         if signal not in {"interactive", "content"} and self._human_verification(page):
             signal = "interactive"
+        if (signal == "main_pending" and self.login_landing is page and _origin(page.url) == self.identity_origin
+                and status not in (401, 403) and not self.pending_receiver and not self.issuing_code):
+            report = self._login_report() if self.login_posts is not None else self.last_login_transport
+            if (report and 200 <= report.get("http_status", 0) < 400
+                    and page.evaluate(_LANDING_NAVIGATION)):
+                signal = "navigation"
         return signal, status if http_error else None
 
     def _verification_frames(self, page):
@@ -863,6 +989,12 @@ class _Session:
                         element.dispose()
         return self.observe()
 
+    def _render_limit(self, page, signal=None):
+        """主框架脚本在途或页面仍显示加载提示时多等一段。新脚本和界面变化都不重新计时。"""
+        if signal == "loading_indicator" or (self.navigation_read and self.navigation_read.pending_scripts(page)):
+            return 2 * _RENDER_TIMEOUT_SECONDS
+        return _RENDER_TIMEOUT_SECONDS
+
     def _wait_for_render(self, budget: float, restart: bool):
         """在同一加载段按实耗时间被动观察，窗口、表单输入和站点动作均由原任务持有。"""
         deadline = monotonic() + budget
@@ -880,6 +1012,11 @@ class _Session:
                 # 路由器返回空文档后由当前页面导航，避免 HTML 相对链接解析到旧路径。
                 page.goto(target, wait_until="commit", timeout=6500)
                 continue
+            if page.url == "chrome-error://chromewebdata/" and self.navigation_read:
+                # 这是浏览器提交的网络错误文档，原标签仍在。不把错误页的地址、正文或内部按钮交给模型。
+                self.loading_since = None
+                reason = self.navigation_read.errors.get(page.main_frame, "主文档连接失败")
+                return page, {"state": "ready", "signal": "network_error", "failure": reason}
             if not _origin(page.url) and page.url != "about:blank":
                 raise BrowserTaskError("当前标签页不是网站页面，请切回任务的网站标签页。")
             try:
@@ -898,7 +1035,7 @@ class _Session:
             if page != self.loading_page or self.loading_since is None:
                 self.loading_page, self.loading_since = page, now
             elapsed = now - self.loading_since
-            if signal in {"interactive", "content", "http_error"}:
+            if signal in {"interactive", "content", "navigation", "http_error"}:
                 self.loading_since = None
                 result = {"state": "ready", "signal": signal, "waited_seconds": int(elapsed)}
                 if status is not None:
@@ -909,7 +1046,7 @@ class _Session:
             if restart and elapsed >= _RENDER_TIMEOUT_SECONDS:
                 self.loading_since, elapsed = now, 0
             restart = False
-            remaining = _RENDER_TIMEOUT_SECONDS - elapsed
+            remaining = self._render_limit(page, signal) - elapsed
             if remaining <= 0 or now >= deadline:
                 if status is not None and remaining <= 0 and signal == "blank":
                     # 脚本一直没产生可读页面，按主文档的实际错误结束，避免重新提交表单。
@@ -933,28 +1070,46 @@ class _Session:
                     raise
 
     def observe(self, offset: int = 0, *, wait_seconds=None, restart: bool = False, wait_verification: bool = False) -> dict:
-        """在当前窗口读取验证及发码反馈；明确的本人验证优先于被遮挡的验证码框。"""
+        """观察原动作。只读菜单切换被中断时复核原地址，只允许一次恢复，不能重做上个动作。"""
+        if self.navigation_read and self.navigation_read.page and (reason := self.navigation_read.recover(self)):
+            observation = self._snapshot(0, _OBSERVE_RENDER_SECONDS, False)
+            observation["entry_reopen" if self.navigation_read.entry else "menu_retry"] = reason
+            return observation
         if restart and self.code_wait_started is not None:
             self.code_wait_started = monotonic()
         if self.unfinished_action:
             action = self.unfinished_action
             if restart:
                 action["since"] = monotonic()
-            remaining = _RENDER_TIMEOUT_SECONDS - (monotonic() - action["since"])
+            remaining = self._render_limit(self._active(), action.get("loading_signal")) - (monotonic() - action["since"])
             if not wait_action(action, min(wait_seconds or 0, max(0, remaining))):
                 observation = self._snapshot(offset, 0, False)
                 elapsed = monotonic() - action["since"]
                 observation["action_pending"] = True
-                observation["render"].update(state="timed_out" if elapsed >= _RENDER_TIMEOUT_SECONDS else "loading",
+                action["loading_signal"] = observation["render"]["signal"]
+                limit = self._render_limit(self._active(), action["loading_signal"])
+                observation["render"].update(state="timed_out" if elapsed >= limit else "loading",
                                              signal="action_pending", waited_seconds=int(elapsed))
                 return observation
             self.unfinished_action = None
         observation = self._snapshot(offset, wait_seconds, restart)
+        if (self.navigation_read and self.navigation_read.page and self.navigation_read.entry
+                and (observation["render"]["signal"] in {"network_error", "http_error"}
+                     or observation["render"]["state"] == "timed_out")
+                and (reason := self.navigation_read.recover(self))):
+            # 网络失败或脚本停滞可能发生在本次等待内。交还用户前做最后一次受保护的恢复检查。
+            observation = self._snapshot(0, _OBSERVE_RENDER_SECONDS, False)
+            observation["entry_reopen"] = reason
+        if self.navigation_read and observation["render"]["state"] != "loading":
+            self.navigation_read.page = None
         if wait_verification and observation.get("human_verification") and observation["render"]["state"] == "loading":
             deadline = min(monotonic() + _WAIT_VERIFICATION_SECONDS, self.verification_since + _RENDER_TIMEOUT_SECONDS)
             while monotonic() < deadline and self._human_verification(self._active()):
                 self._active().wait_for_timeout(max(0, min(_RENDER_POLL_SECONDS, deadline - monotonic())) * 1000)
             observation = self._snapshot(offset, 0, False)
+        if self.late_login_request is not None and self.last_login_transport["state"] != "pending":
+            observation["login_transport"] = self.last_login_transport
+            self.late_login_request = None
         if self.code_wait_started is None:
             return observation
         # 站点可能先显示原表单，再异步拒绝发码。给页面反馈和迟挂载的输入框留出时间。
@@ -986,7 +1141,7 @@ class _Session:
             observation = self._snapshot(offset, 0, False)
 
     def _snapshot(self, offset: int, wait_seconds, restart: bool) -> dict:
-        """用 Playwright 的 AI 快照读取实际可访问内容，每次仅公开这一页快照的引用。"""
+        """返回当前快照和一次性引用。等待期间只给出脚本数量，网络错误页不读取网页内容。"""
         page, render = self._wait_for_render(_OBSERVE_RENDER_SECONDS if wait_seconds is None else wait_seconds, restart)
         # 路由与弹窗事件可能在取快照时到达。始终以当前实际读取的标签标识快照。
         tab = self.tab
@@ -995,6 +1150,15 @@ class _Session:
         self._clear_refs()
         self.generation += 1
         self.observed_page = page
+        if self.navigation_read and render["state"] in {"loading", "timed_out"}:
+            scripts = self.navigation_read.pending_scripts(page)
+            if scripts:
+                render["pending_scripts"] = len(scripts)
+                render["scripts_with_response"] = len(scripts & self.navigation_read.script_responses)
+        if render["signal"] == "network_error":
+            return {"tab": tab, "title": "", "origin": "", "snapshot": "", "render": render,
+                    "tabs": [{"id": key, "origin": self._text(_origin(p.url)), "title": ""}
+                             for key, p in tuple(self.tabs.items()) if self._allowed_tab(key) and _origin(p.url)]}
         verification = self._human_verification(page)
         text = page.aria_snapshot(mode="ai")
         lines, size, next_offset = [], 0, None
@@ -1013,7 +1177,8 @@ class _Session:
                 separator = line.find(":", node.end())
                 match = _REF.search(line, node.end(), separator if separator >= 0 else len(line))
             if match:
-                public_ref = f"s{self.generation}:{match[1]}"
+                # 跨文档后的原生引用可能带 frame 前缀。只公开当次序号，原引用留在本机映射。
+                public_ref = f"s{self.generation}:e{len(self.refs) + 1}"
                 role = node[1] if node else ""
                 name = (node[2] or "") if node else ""
                 self.refs[public_ref] = (match[1], role, name)
@@ -1104,6 +1269,15 @@ class _Session:
             observation["code_request_control"] = True
         if code_available:
             observation["code_request_available"] = True
+        if self.testing:
+            private = set()
+            if (observation["render"]["state"] == "ready"
+                    and not any(observation.get(key) for key in ("private_fields_visible", "login_form_active",
+                                                                 "human_verification", "credential_form_visible"))):
+                observation["query_view"] = observe_query(page, self._text, self.query_values, private=private)
+                # 短回填值在每次观察时定向遮盖。全局替换单个字母、数字会损坏引用和工具参数。
+                self.secrets.update(value for value in private if len(value.strip()) >= 3)
+            redact_observation(observation, private)
         return observation
 
     def _control(self, ref: str):
@@ -1199,6 +1373,7 @@ class _Session:
         self._release_login()
         self.login_binding = frame, state
         self.last_login_transport = None
+        self.late_login_request = None
         self.post_frame = frame
 
     def _login_state(self, frame):
@@ -1245,7 +1420,7 @@ class _Session:
         via_label = action == "click" and info["same"] and info["checkbox"] and info["labelOnly"]
         if action == "set_slider" and (info["disabled"] or not info["visible"]):
             raise ControlDenied(SLIDER_UNAVAILABLE)
-        text = check_write(info, name, via_label=via_label)
+        text = check_write(info, name, via_label=via_label, test_entry=self.testing and action == "click" and not issue)
         pending_target = None
         if activate and info["native"] and info["action"] and _origin(info["action"]) != origin:
             # 只允许原生 POST，未登记的提交先完成下方表单归属和用途核实，再显示卡片。
@@ -1294,6 +1469,7 @@ class _Session:
             state.evaluate("s => { s.attempted = true }")
             # 文档跳转会释放元素句柄，提交事实仍须保留到页面核实或明确更正。
             self.submission_pending = state.evaluate("s => s.kind")
+            self.login_landing = frame.page
             self.login_posts = {}
         elif activate and info["same"] and info["checkbox"]:
             if control.evaluate(AGREEMENT_STATE) != "pending":
@@ -1318,6 +1494,8 @@ class _Session:
             return {"receiver_request": self.pending_receiver["fields"]}
         if self.unfinished_action and action != "observe":
             return self.observe()
+        if self.navigation_read and action != "observe":
+            self.navigation_read.page = None
         track = action in {"click", "submit_login", "press", "select", "set_slider"}
         self.action_requests = {} if track else None
         self.blocked_redirect = False
@@ -1329,8 +1507,7 @@ class _Session:
             if self.issuing_code:
                 observed["code_transport"] = self._login_report()
             elif self.login_posts is not None:
-                self.last_login_transport = self._login_report()
-                observed["login_transport"] = self.last_login_transport
+                observed["login_transport"] = self._remember_login_report()
             elif self.last_login_transport and observed.get("login_form_active"):
                 observed["last_login_transport"] = self.last_login_transport
             if self.login_posts and len(self.login_posts) == 1:
@@ -1361,8 +1538,8 @@ class _Session:
             self.authentication_action = False
 
     def _declared_document(self, control, implicit_submit):
-        """读取当前链接或原生表单的导航目标，仅用于与本次真实主文档请求核对。"""
-        target = control.evaluate("""(el, implicit) => {
+        """从原生属性和按钮覆盖读取导航目标，避免同名表单项干扰主文档核对。"""
+        target = control.evaluate("""(el, implicit) => {""" + FORM_NATIVE + """
             const link = el.closest('a[href]');
             if (link) return ['GET', link.href];
             const submitter = el.closest('button[type=submit],button:not([type]),input[type=submit],input[type=image]');
@@ -1370,9 +1547,8 @@ class _Session:
             const form = submitter?.form || (field && el.form);
             if (!form) return null;
             const button = submitter || form.querySelector('button[type=submit],button:not([type]),input[type=submit],input[type=image]');
-            const method = button?.hasAttribute('formmethod') ? button.formMethod : form.method;
-            const url = button?.hasAttribute('formaction') ? button.formAction : form.action;
-            return [method.toUpperCase(), url];
+            const {method,action} = formSubmission(form, button);
+            return [method.toUpperCase(), action];
         }""", implicit_submit)
         if target:
             method, url = target
@@ -1382,18 +1558,21 @@ class _Session:
         return None
 
     def _perform_action(self, action, ref, value, tab):
-        """执行一次模型选定的页面动作，再读取变化后的真实页面和新控件引用。"""
+        """执行选定动作。菜单在点击后可能立即卸载，先取原节点的可见文案，成功后才记入重进路径。"""
         if action == "observe":
             if value is not None and not str(value).isdigit():
                 raise BrowserTaskError("请使用上一份观察给出的下一段位置。")
             return self.observe(int(value or 0))
         page = self._active()
+        source_url = page.url
         role, name = "", ""
+        caption = ""
         if self.tab_recovery or action == "reopen_entry" and self.protect_entry:
             # 失去原标签时只交还现场。旧页面上的指令不能在找回的标签上代为执行。
             self.tab_recovery = self.tab_recovery or "preserved"
             return self.observe()
         activity = None
+        query_before = None
         if action == "wait_for_user":
             return self._observe_user_step(ref, value)
         # 验证可能在上个快照之后才出现；先重新核对，再决定能否点击、按键或填表。
@@ -1404,6 +1583,8 @@ class _Session:
             if role != "slider":
                 raise BrowserTaskError("请使用本次观察中业务数值滑块的控件引用。")
             self._authorize_control(control, action, role, name, value, ref)
+            if self.testing:
+                query_before = observe_query(page, self._text, self.query_values, control)
             measured = set_slider(control, value)
             self.query_values.add(str(value))
         elif action == "hover":
@@ -1415,17 +1596,32 @@ class _Session:
                 raise BrowserTaskError(_STALE)
             try:
                 self.post_frame = element.owner_frame()
-                with watch_action(control, self.post_frame, _OBSERVE_RENDER_SECONDS) as activity:
+                with watch_action(control, self.post_frame, _OBSERVE_RENDER_SECONDS,
+                                  navigation="menu" if self.testing else "") as activity:
                     element.hover(timeout=6500)
             finally:
                 element.dispose()
         elif action in {"click", "submit_login", "fill", "press", "select", "send_code", "resend_code"}:
             control, role, name = self._control(ref)
+            if (self.testing and action == "click" and role in {"menuitem", "tab"}
+                    and not self.login_binding and not auth_entry(name)):
+                self.navigation_read.settle_previous(page)
+                if page != self._active() or source_url != page.url or self._human_verification(page):
+                    return self.observe()
             label = self._authorize_control(control, action, role, name, value, ref)
             if self.pending_receiver:
                 return {}
+            # 允许在落地页悬停展开菜单。选择目标后恢复主区判定，旧菜单不能代表新模块可用。
+            if self.login_posts is None:
+                self.login_landing = None
+            if (self.testing and self.login_posts is None
+                    and (action in ("click", "select") or action == "press" and value in {"Enter", "Space"})):
+                query_before = observe_query(page, self._text, self.query_values, control)
             if action == "click" and ref in self.captioned_images:
                 control = current_captioned_image(control, name, self.captioned_images[ref])
+            if self.testing and action == "click" and role == "menuitem" and self.login_posts is None:
+                from .functional_state import menu_caption
+                caption = menu_caption(control, name)
             if action in {"click", "submit_login"} or action == "press" and value in {"Enter", "Space"}:
                 self.action_document = self._declared_document(control, action == "press" and value == "Enter")
             if action in {"click", "submit_login", "send_code", "resend_code"}:
@@ -1440,9 +1636,23 @@ class _Session:
                     finally:
                         label.dispose()
                 else:
-                    with watch_action(control, self.post_frame, _OBSERVE_RENDER_SECONDS) as activity:
+                    navigation = ""
+                    if self.testing and action == "click" and self.login_posts is None and not self.post_scope:
+                        if role in {"menuitem", "tab"} or role == "button" and control.evaluate(
+                                """el=>!el.closest('form,[role=form]') && el.matches('[aria-haspopup=dialog]')"""):
+                            navigation = "editor"
+                            if (role in {"menuitem", "tab"} and self.post_frame == page.main_frame
+                                    and self._text(name) == name and name and not self.submission_pending):
+                                self.navigation_read.begin(page, name)
+                        elif role == "button" and control.evaluate("""el=>!el.closest('form,[role=form]') &&
+                                el.matches('[aria-haspopup=menu],[aria-haspopup=true],[aria-expanded]')"""):
+                            navigation = "menu"
+                    with watch_action(control, self.post_frame, _OBSERVE_RENDER_SECONDS,
+                                      navigation=navigation) as activity:
                         self.activity = activity
-                        control.click(timeout=6500)
+                        # 点击完成不代表随后的整页导航已结束，给浏览器留出完整的文档预算。
+                        menu = self.navigation_read and self.navigation_read.page == page
+                        control.click(timeout=27500 if menu else 6500)
             elif action == "fill":
                 info = control.evaluate(_FIELD_INFO)
                 if info["challenge"]:
@@ -1488,7 +1698,9 @@ class _Session:
             if self.login_binding and self.denied_controls:
                 raise ControlDenied("已保留填写现场，请在原运行查看当前表单，不要重开入口。", repeated=True)
             # 登录完成后可重开本次任务的原入口，找回未进入历史的详情。
-            page.goto(self.entry_url, wait_until="commit", timeout=15000)
+            response = page.goto(self.entry_url, wait_until="commit", timeout=25000)
+            if not self.business_origin and not self.login_binding:
+                self._watch_entry(page, response, scripts_only=True)
         elif action == "scroll":
             if ref:
                 control, role, name = self._control(ref)
@@ -1516,9 +1728,14 @@ class _Session:
             raise BrowserTaskError("已操作所选控件，暂时无法读取变化后的页面，请先重新观察当前任务。") from None
         if observed.get("tab_recovery"):
             return observed
+        if self.testing and action in {"hover", "click"}:
+            from .functional_state import remember_entry
+            remember_entry(self, source_url, page.url, action, role, name, caption)
         if action in {"click", "press", "select_tab", "back"}:
             self.protect_entry = False
         observed["performed"] = {"action": action, "role": role, "name": self._text(name, semantic=True)[:240]}
+        if query_before is not None:
+            observed["_query_before"] = query_before
         if action == "set_slider":
             observed["performed"]["value"] = measured
         return observed
@@ -1728,6 +1945,7 @@ class _Session:
     def export_state(self):
         """导出可复用的会话，排除站点在表单或本地存储回显过的一次性验证码。"""
         self.submission_pending = None
+        self.late_login_request = None
         self._release_login()
         self.business_origin = _origin(self._active().url)
         self.business_history = [self.tab]
@@ -1758,11 +1976,10 @@ class _Session:
         self._clear_refs()
         self.context.set_storage_state(storage_state)
         self.tab = tab
-        page.goto(target, wait_until="commit", timeout=15000)
-        return self.observe()
+        return self._open_entry(page, target, monotonic())
 
     def dispatch(self, operation: str, arguments: dict):
-        """分派有限的本地指令，阻断带有 URL、输入值或调用栈的驱动错误。"""
+        """分派本机指令。业务表单执行只对持有原任务能力的测试后端开放。"""
         try:
             if operation == "start":
                 return self.start(**arguments)
@@ -1803,6 +2020,22 @@ class _Session:
                 return self.restore(**arguments)
             if operation == "method" and self.context:
                 return self._text(arguments["method"], semantic=True)
+            if operation == "safe_plan" and self.context and self.testing:
+                text = json.dumps(arguments["plan"], ensure_ascii=False)
+                return self._text(text) == text
+            if operation in ("functional_snapshot", "functional_case") and self.context and self.testing:
+                if operation == "functional_case" and not arguments.get("lease"):
+                    raise ControlDenied("没有已领取的测试用例，未尝试输入。")
+                from .functional_browser import execute, snapshot
+                return (snapshot if operation == "functional_snapshot" else execute)(self, **arguments)
+            if operation == "field_photo" and self.context and self.testing:
+                from .functional_actions import field_photo
+                return field_photo(self, **arguments)
+            if operation == "evidence_image" and self.context and self.testing:
+                page = self._active()
+                if page != self.observed_page or self.tab_recovery or self.unfinished_action:
+                    return None
+                return evidence_image(page, self._text, arguments["allowed"])
             if operation == "close":
                 self._discard_receiver()
                 return True
@@ -1813,12 +2046,14 @@ class _Session:
         raise BrowserTaskError("此任务没有可继续操作的浏览器。")
 
 
-def start_browser(url: str, *, storage_state: dict | None = None, secrets=(), login_method=None, explore=False) -> tuple[dict, dict]:
-    """启动独占运行的 Chromium，向可信调用端返回本机能力和可向模型公开的观察。"""
+def start_browser(url: str, *, storage_state: dict | None = None, secrets=(), login_method=None, explore=False,
+                  testing=False, lifetime=None) -> tuple[dict, dict]:
+    """通过已验证的本机连接传递本次浏览器启动参数，运行归属与期限不放进页面观察。"""
     handle = launch_worker()
     try:
         observed = call_worker(handle, "start", url=url, storage_state=storage_state, secrets=secrets,
-                               login_method=login_method, explore=explore)
+                               login_method=login_method, explore=explore, testing=testing,
+                               **({"lifetime": lifetime} if lifetime else {}))
         return handle, observed
     except BrowserTaskError:
         with suppress(BrowserTaskError):
@@ -1894,6 +2129,31 @@ def close_browser(handle: dict) -> None:
     call_worker(handle, "close")
 
 
+def _serve_worker(session):
+    """把一次启动的私有运行归属留在工作进程。只在没有浏览器调用执行时检查是否需要退出。"""
+    from .browser_tasks import worker_finished
+    lifetime = None
+
+    def dispatch(operation, arguments):
+        """从首个启动指令提取宿主和预算，防止后续指令替换归属。"""
+        nonlocal lifetime
+        if operation == "start":
+            if lifetime is not None:
+                raise BrowserTaskError("当前浏览器已绑定运行，不能再次启动。")
+            lifetime = arguments.pop("lifetime", None)
+        result = session.dispatch(operation, arguments)
+        if operation == "start" and lifetime and lifetime.get("require_binding"):
+            # 开页期间 DSH 还没有运行号。仅从首个结果可交付时开始计算本机守卫的接管时间。
+            lifetime["bind_by"] = monotonic() + 10
+        return result
+
+    def tick():
+        """测试和探索到期或失去宿主时结案，普通浏览器沿用原空闲期限。"""
+        return lifetime is not None and worker_finished(lifetime)
+
+    serve(dispatch, tick=tick, pump=session.pump)
+
+
 if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:
     with ExitStack() as stack:
-        serve(_Session(stack).dispatch)
+        _serve_worker(_Session(stack))

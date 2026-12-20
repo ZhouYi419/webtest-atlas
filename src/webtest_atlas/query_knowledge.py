@@ -229,6 +229,16 @@ def get_method(db, deployment_id, account_id, method_id):
     return _public_method(rows[0]) if rows else None
 
 
+def same_operation(left, right):
+    """模块与操作沿用知识表的规范化键，禁止凭相似度借用个案预期。"""
+    return all(_key(left[field]) == _key(right[field]) for field in ("module", "operation"))
+
+
+def has_method(db, deployment_id, account_id, operation):
+    """只在当前身份可用的已验证方法中查重，防止简单测试覆盖原有完整探索结果。"""
+    return any(same_operation(row, operation) for row in _method_rows(db, deployment_id, account_id))
+
+
 def export_methods(db, deployment_id, account_id, goal=None, *, offset=0):
     """分批列出同范围的脱敏知识，包含仅观察入口或暂缺权限的发现。"""
     methods = _rank([_public_method(row) for row in _method_rows(db, deployment_id, account_id, verified_only=False)], goal)
@@ -258,9 +268,57 @@ def exploration_progress(db, run_id):
             "discoveries": [dict(row) for row in discoveries]}
 
 
+def public_text(value):
+    """运行报告和知识导出共同遮盖账号、网络参数与凭据。"""
+    return _shared_text(value)
+
+
+FUNCTION_LIMITS = {"min_length": "minLength", "max_length": "maxLength", "minimum": "min",
+                   "maximum": "max", "max_bytes": "maxBytes"}
+
+
+def validated_rule(rule, quote):
+    """只接收能从用户原文核对的条件和目标值，禁止无条件宣称一切查询都应成功或查空。"""
+    if not isinstance(rule, dict) or set(rule) - {"kind", "when", "field", "expected"}:
+        raise SiteConfigError("请提供规则类型、适用条件及要核对的字段。")
+    kind, when = rule.get("kind"), rule.get("when", {})
+    field, expected = rule.get("field", ""), rule.get("expected", "")
+    # 存在性由类型表达，原句中重复给出的说明不充当页面提示语断言。
+    if kind in ("empty", "found") and isinstance(expected, str) and expected in quote:
+        expected = ""
+    if (kind not in ("found", "empty", "equals", "empty_text", "exact", "contains", "required", *FUNCTION_LIMITS)
+            or not isinstance(when, dict) or len(when) > 8
+            or not isinstance(field, str) or not isinstance(expected, str)
+            or (kind in ("found", "empty") and not when)
+            or bool(field) != (kind in ("equals", "exact", "contains", "required", *FUNCTION_LIMITS))
+            or bool(expected) != (kind in ("equals", "empty_text", *FUNCTION_LIMITS))):
+        raise SiteConfigError("命中和无结果要指定条件。字段规则要指明字段，文字或字段预期需给出预期值。")
+    parts = [*when, *when.values(), *([field] if field else []), *([expected] if expected else [])]
+    if (not all(isinstance(v, str) and 0 < len(v) <= 160 and v.strip() == v and _shared_text(v) == v
+                and "〔" not in v for v in parts)
+            or any(value not in quote for value in when.values()) or expected and expected not in quote
+            or field and field not in quote):
+        raise SiteConfigError("条件值、字段和预期需引用本次用户提供的非敏感原文，不能从网页补写。")
+    if kind == "equals" and not when and not re.search(r"所有|每(?:一)?(?:个|条|笔|行|项)|全部|一律|均(?:为|应)|都(?:应|是)", quote):
+        raise SiteConfigError("字段取值需要适用条件。只有明确适用于全部记录时才能省略 when。")
+    if kind in FUNCTION_LIMITS:
+        numeric = kind in ("minimum", "maximum")
+        pattern = r"-?\d{1,16}(?:\.\d{1,10})?|\d{4}-\d{2}-\d{2}" if numeric else r"[1-9]\d{0,8}"
+        if not re.fullmatch(pattern, expected) or not re.search(r"(?<![\d.\-])" + re.escape(expected) + r"(?![\d.])", quote):
+            raise SiteConfigError("限制需使用原文中的完整数值、日期或字节数，不从网页推断。")
+    return {"kind": kind, "when": when, "field": field, "expected": expected}
+
+
+def rule_group(rule):
+    """同一条件下按检查目的和字段修订，个案值保留大小写和标点。"""
+    kind = {"found": "presence", "empty": "presence", "contains": "match", "exact": "match"}.get(
+        rule["kind"], rule["kind"])
+    return json.dumps([kind, _key(rule["field"]), rule["when"]], sort_keys=True, ensure_ascii=False)
+
+
 def record_expectation(db, *, deployment_id, account_id, module, operation, expectation, source_run, source_step,
-                       recorded_at):
-    """追加用户明确提供的业务预期修订，保留此前的规则和来源。"""
+                       recorded_at, rule=None, replace_revision=None):
+    """不同适用条件独立保存。同一条件的冲突须明确给出现行版本，避免并发覆盖。"""
     _verify_scope(db, source_run, deployment_id, account_id)
     if (not all(isinstance(value, str) and 1 <= len(value.strip()) <= limit
                 for value, limit in ((module, 160), (operation, 160), (expectation, 800))) or not _key(operation)):
@@ -268,11 +326,22 @@ def record_expectation(db, *, deployment_id, account_id, module, operation, expe
     if any(_CREDENTIAL.search(value) for value in (module, operation, expectation)):
         raise SiteConfigError("请从业务预期中移除密码、令牌或其他凭据，再记录规则。")
     module, operation, expectation = (_shared_text(value.strip()) for value in (module, operation, expectation))
+    structured = validated_rule(rule, expectation) if rule is not None else None
+    group = rule_group(structured) if structured else ""
+    if structured or replace_revision is not None:
+        previous = db.execute("""SELECT revision,rule_json FROM knowledge_expectations
+            WHERE deployment_id=? AND account_id IS ? AND module_key=? AND operation_key=? AND rule_key=?
+            ORDER BY revision DESC LIMIT 1""",
+            (deployment_id, account_id, _key(module), _key(operation), group)).fetchone()
+        if replace_revision is not None and (not previous or previous["revision"] != replace_revision):
+            raise SiteConfigError("原规则版本、条件或身份已变化，请先查看当前规则再更正。")
+        if previous and structured and structured != json.loads(previous["rule_json"]) and replace_revision is None:
+            raise SiteConfigError(f"与现有规则第 {previous['revision']} 版冲突，请确认是否更正该规则，原版本仍有效。")
     return db.execute("""INSERT INTO knowledge_expectations
-        (deployment_id,account_id,module,operation,module_key,operation_key,expectation,source_run,source_step,recorded_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING revision""",
+        (deployment_id,account_id,module,operation,module_key,operation_key,expectation,source_run,source_step,recorded_at,
+         rule_key,rule_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING revision""",
         (deployment_id, account_id, module, operation, _key(module), _key(operation), expectation, source_run,
-         source_step, recorded_at)).fetchone()[0]
+         source_step, recorded_at, group, json.dumps(structured, ensure_ascii=False) if structured else None)).fetchone()[0]
 
 
 def load_expectations(db, deployment_id, account_id, goal=None):
@@ -281,18 +350,32 @@ def load_expectations(db, deployment_id, account_id, goal=None):
 
 
 def _expectations(db, deployment_id, account_id, goal=None):
-    """按明确的业务操作和身份列出现行规则及其最近的来源修订。"""
+    """按身份、操作和规则用途列出每一条现行规则及其来源修订。"""
     rows = db.execute("""SELECT revision,module,operation,expectation,source_run,source_step,recorded_at,
-        module_key,operation_key,account_id FROM knowledge_expectations WHERE deployment_id=?
+        module_key,operation_key,account_id,rule_key,rule_json FROM knowledge_expectations WHERE deployment_id=?
         AND (account_id IS NULL OR account_id=?) ORDER BY (account_id IS NOT NULL) DESC,revision DESC""",
         (deployment_id, account_id)).fetchall()
     groups = {}
     for row in rows:
-        key = (row["account_id"], row["module_key"], row["operation_key"])
+        key = (row["account_id"], row["module_key"], row["operation_key"], row["rule_key"])
         public = {name: row[name] for name in ("revision", "module", "operation", "expectation", "source_run", "source_step",
                                              "recorded_at")}
+        if row["rule_json"]:
+            public["rule"] = json.loads(row["rule_json"])
         if key not in groups:
             groups[key] = {**public, "scope": "public" if row["account_id"] is None else "selected_account", "revisions": []}
         if len(groups[key]["revisions"]) < _METHOD_LIMIT:
             groups[key]["revisions"].append(public)
     return _rank(list(groups.values()), goal)
+
+
+def operation_rules(db, deployment_id, account_id, module, operation):
+    """已登录查询的可见数据可能与匿名页面不同。自动判定只用同身份同操作的结构化预期。"""
+    groups = {}
+    scope = "selected_account" if account_id else "public"
+    for entry in _expectations(db, deployment_id, account_id):
+        if (entry["scope"] == scope and "rule" in entry
+                and same_operation(entry, {"module": module, "operation": operation})):
+            groups.setdefault(rule_group(entry["rule"]), {k: entry[k] for k in
+                              ("revision", "source_run", "source_step", "expectation", "rule", "scope")})
+    return groups

@@ -16,6 +16,10 @@ class BrowserTaskError(Exception):
     """可交给当前用户的固定原因；不携带驱动诊断、调用参数或页面原文。"""
 
 
+class WorkerTimeout(BrowserTaskError):
+    """原调用可能仍在工作进程中处理。只有观察操作可在同一次任务中继续查询。"""
+
+
 class ControlDenied(BrowserTaskError):
     """操作未获许可，保留原运行；重复被拒时通知宿主中止自动重试。"""
 
@@ -27,6 +31,8 @@ class ControlDenied(BrowserTaskError):
 
 _UNAVAILABLE = "当前任务的浏览器已关闭或中断，请从站点重新打开。"
 _LIMIT = 16 * 1024 * 1024
+# 观察超时只需要继续查询，给宿主留出返回进度的时间。写入要等到核对和恢复完成。
+_REPLY_SECONDS = {"wait_for_render": 45, "functional_snapshot": 115, "functional_case": 405}
 
 
 def _encode(value: dict) -> bytes:
@@ -88,7 +94,7 @@ def launch_worker() -> dict:
 
 
 def call_worker(handle: dict, operation: str, **arguments):
-    """只向回环端口发送已持有能力的任务指令；网络及编码错误使用固定提示。"""
+    """只向回环端口发送已持有能力的任务指令，功能用例需留出独立回读和恢复时间。"""
     try:
         with socket.create_connection(("127.0.0.1", handle["port"]), timeout=4) as connection:
             with connection.makefile("rb") as stream:
@@ -102,7 +108,8 @@ def call_worker(handle: dict, operation: str, **arguments):
                                    "operation": operation, "arguments": arguments})
                 if len(request) > _LIMIT:
                     raise BrowserTaskError("任务的本地数据过大，无法传给浏览器。")
-                connection.settimeout(65)
+                # 三次独立回读各最多 100 秒，两次写操作各 30 秒，另留控件核验及脱敏截图时间。
+                connection.settimeout(_REPLY_SECONDS.get(operation, 65))
                 connection.sendall(request)
                 reply = _decode(stream)
         if "error" in reply:
@@ -110,25 +117,35 @@ def call_worker(handle: dict, operation: str, **arguments):
                 raise ControlDenied(reply["error"], reply["repeated"])
             raise BrowserTaskError(reply["error"])
         return reply["result"]
+    except TimeoutError:
+        raise WorkerTimeout("本机浏览器工作进程响应超时，结果仍待核实。请观察原窗口，不能重发操作。") from None
     except (OSError, ValueError, KeyError, TypeError):
         raise BrowserTaskError(_UNAVAILABLE) from None
 
 
-def serve(dispatch) -> None:
-    """串行运行私有命令，关闭或长期无人操作时退出；不记录请求和响应。"""
+def serve(dispatch, *, tick=None, pump=None) -> None:
+    """在同一线程串行处理私有命令、浏览器网络事件和任务到期检查，避免等待宿主期间阻断页面。"""
     token = secrets.token_urlsafe(32)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(8)
-        listener.settimeout(5)
+        listener.settimeout(.025 if pump else 1)
         sys.stdout.buffer.write(_encode({"port": listener.getsockname()[1], "token": token, "pid": os.getpid()}))
         sys.stdout.buffer.flush()
         sys.stdout.close()
         deadline = monotonic() + 60
+        next_check = monotonic()
         while monotonic() < deadline:
+            if tick and monotonic() >= next_check:
+                if tick():
+                    return
+                next_check = monotonic() + 1
             try:
                 connection, _ = listener.accept()
             except TimeoutError:
+                # 同步 Playwright 只在驱动调用期间向 Python 分发事件。阻塞等待模型会暂停所有路由。
+                if pump:
+                    pump()
                 continue
             with connection:
                 try:
@@ -151,9 +168,17 @@ def serve(dispatch) -> None:
                         reply = {"error": str(exc)}
                         if isinstance(exc, ControlDenied):
                             reply["repeated"] = exc.repeated
-                    connection.sendall(_encode(reply))
+                    except (ValueError, KeyError, TypeError):
+                        # 已鉴权的操作处理失败与客户端握手中断分开，错误细节可能含私密输入。
+                        reply = {"error": "浏览器工作进程处理指令失败，未确认结果，请核实原页面。"}
                     if operation == "close":
+                        # 关闭命令已经鉴权并执行。即使宿主抢先断开，也必须退出并释放浏览器。
+                        try:
+                            connection.sendall(_encode(reply))
+                        except OSError:
+                            return
                         return
+                    connection.sendall(_encode(reply))
                 except (OSError, ValueError, KeyError, TypeError):
                     # 错误或中途退出的客户端不会影响下一次已授权的调用。
                     continue

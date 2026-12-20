@@ -16,6 +16,10 @@ _WRITE_PATH = re.compile(r"(?:^|[/_.-])(?:create|delete|remove|save|edit|approve
 _READ_CONTROL = re.compile(r"查询|检索|搜索|筛选|过滤|查看|详情|返回|展开|收起|列表|下一页|上一页|清空条件|重置条件|"
                            r"\b(?:search|filter|find|view|details|next page|previous page|reset filters|read)\b", re.I)
 _AUTH_ENTRY = re.compile(r"登[录陆]|验证码|同意.*协议|记住.*登|\b(?:sign in|log in|login|otp|verification code|terms)\b", re.I)
+_OPEN_EDITOR = re.compile(r"^(?:编辑|修改|edit\b)", re.I)
+_EDITOR_RISK = re.compile(
+    r"密码|口令|权限|账号|安全|确认|提交|应用|审批|发货|发布|支付|转账|订单|立即|批量|切换|绑定|重置|"
+    r"password|credential|security|permission|confirm|submit|apply|publish|transfer|payment|reset|bulk|account", re.I)
 
 
 def labels(text):
@@ -71,6 +75,18 @@ PANEL_METHOD = """el => {
 }"""
 
 
+# HTML 表单的同名输入会覆盖 form.id、action、method、target 和 elements。
+# 统一从原生属性访问器读取，既不把控件节点当作地址，也保留提交按钮的显式覆盖。
+FORM_NATIVE = """
+    const formValue = (form, key) => Reflect.get(HTMLFormElement.prototype, key, form);
+    const formSubmission = (form, button) => ({
+        action: button?.hasAttribute('formaction') ? button.formAction : formValue(form, 'action'),
+        method: button?.hasAttribute('formmethod') ? button.formMethod : formValue(form, 'method'),
+        dest: button?.hasAttribute('formtarget') ? button.formTarget : formValue(form, 'target')
+    });
+"""
+
+
 # 无 form 的页面只取能包含这组字段的局部面板。
 _SCOPE = """fields => {
     const field = fields.at(-1), form = field.form;
@@ -87,7 +103,7 @@ _SCOPE = """fields => {
     if (!scope || (!form && fields.some(el => panel(el) !== panel(field) || !scope.contains(el)))) return null;
     if (!form && scope === document.body && fields.length > 1 &&
         fields.some(el => el.closest('main,aside,nav,header,footer') !== field.closest('main,aside,nav,header,footer'))) return null;
-    const members = form ? [...form.elements] : [...scope.querySelectorAll('input')].filter(el => !el.form);
+    const members = form ? [...formValue(form,'elements')] : [...scope.querySelectorAll('input')].filter(el => !el.form);
     const passwords = members.filter(el => el.type === 'password' && visible(el));
     if (passwords.length > 1 || members.some(el => el.autocomplete?.split(' ').includes('new-password') && visible(el))) return null;
     return {field, fields, form, scope};
@@ -96,6 +112,7 @@ _SCOPE = """fields => {
 
 # 不持有第二份字段值。原生自动提交也消费这次机会，后续 observe 和新的快照编号不能重新授权。
 BIND_LOGIN = """(field, [fields, kind]) => {
+""" + FORM_NATIVE + """
     const state = (SCOPE)(fields);
     if (!state) return null;
     const {scope, form} = state;
@@ -135,6 +152,7 @@ AGREEMENT_LABEL = """el => {
 
 # 只返回判定用的结构、控件名称和声明目标。绝不以文本框的 value 充当名称。
 CONTROL_INFO = """(node, [state, enter]) => {
+""" + FORM_NATIVE + """
     const buttons = 'button,input[type=submit],input[type=image],input[type=button],[role=button],[onclick]';
     const visible = el => el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true}) && el.getClientRects().length;
     const label = el => [el.getAttribute('aria-label'), el.innerText, el.title,
@@ -151,11 +169,30 @@ CONTROL_INFO = """(node, [state, enter]) => {
     const implicit = enter && el.matches('input:not([type=button]):not([type=submit]):not([type=checkbox]):not([type=radio])');
     const target = implicit ? allSubmits[0] : el;
     const native = !!form && (implicit || submits.includes(el));
-    const action = form && (target?.hasAttribute('formaction') ? target.formAction : form.action);
-    const method = form && (target?.hasAttribute('formmethod') ? target.formMethod : form.method);
-    const dest = form && (target?.hasAttribute('formtarget') ? target.formTarget : form.target);
+    const {action,method,dest} = form ? formSubmission(form,target) : {action:null,method:null,dest:null};
     const search = el.closest('[role=search],search') || (form?.querySelector('input[type=search]') && form);
+    let area = form || el.closest('[role=form],[data-autosave],dialog,[role=dialog]');
+    // 没有 form 的编辑组件，约束到最近一组同属的可见按钮，不能由整页其他模块的按钮推断。
+    if(!area && !search) {
+        for(let box=el.parentElement;box && !box.matches('body,html');box=box.parentElement) {
+            const peers = [...box.querySelectorAll(buttons)].filter(b=>b!==el && visible(b) && !owner(b));
+            if(peers.length){area=box;break;}
+            if(box.matches('main,section,article,[role=tabpanel]')) break;
+        }
+    }
+    const editArea = !search && !!area && (area.hasAttribute('data-autosave') || el.hasAttribute('data-autosave') ||
+        [...area.querySelectorAll(buttons)].some(b => visible(b) &&
+          /^(?:提交|确认修改|应用|保\\s*存(?:修改|更改|设置)?|更新|发送(?:消息)?|save(?:changes)?|send|submit|apply|update)$/i.test(label(b).replace(/\\s+/g,''))));
+    // select 的 innerText 包括所有选项，只有归属明确的查询表单才能单独核对其名称。
+    const filterName = el.matches('select') ? [el.getAttribute('aria-label'),el.title,
+        ...[...el.labels].map(label => [...label.childNodes].filter(n=>n.nodeType===3)
+            .map(n=>n.textContent).join(' '))].filter(Boolean).join(' ').slice(0,240) : null;
+    const resetFilter = !!form && (el.matches('input[type=reset],button[type=reset]') ||
+        (link && link.href === formValue(form,'action') && formValue(form,'method') === 'get' && !link.hasAttribute('onclick')));
     const info = {origin:location.origin, href:link?.href || '', download:!!link?.hasAttribute('download'),
+        filterName,resetFilter,editArea,
+        editorEntry:!form && !editArea && !el.closest('[formaction],[form],[contenteditable=true],[data-autosave]') &&
+            el.matches('[role=menuitem],[role=tab],button[aria-haspopup=dialog],[role=button][aria-haspopup=dialog]'),
         action:action || '', unsafeTarget:!!dest && dest !== '_self', expanded:el.hasAttribute('aria-expanded'),
         label:label(el), submitLabel:target ? label(target) : '', native, implicit, postMethod:method === "post",
         searchSubmit:!!search && (native && submits.length <= 1 ||
@@ -163,7 +200,7 @@ CONTROL_INFO = """(node, [state, enter]) => {
         formLabels:submits.map(label), checkbox:el.matches('input[type=checkbox],[role=checkbox]'),
         disabled:!!el.closest('[inert],[aria-disabled=true],:disabled'), visible:visible(el),
         labelOnly:!visible(el) && !!(AGREEMENT_LABEL)(el),
-        privateForm:!!form && [...form.elements].some(f => f.type === 'password' || f.autocomplete === 'one-time-code'),
+        privateForm:!!form && [...formValue(form,'elements')].some(f => f.type === 'password' || f.autocomplete === 'one-time-code'),
         same:false, candidate:false, valid:false, attempted:false};
     if (!state) return info;
     const {scope, fields} = state;
@@ -186,7 +223,7 @@ CONTROL_INFO = """(node, [state, enter]) => {
     info.unique = native ? available.length === 1 : candidates.length === 1;
     info.defaultSafe = !implicit || !target || target !== state.issuer && visible(target) && !auxiliary(target) && !target.disabled;
     info.hasSubmit = available.length > 0;
-    info.incomplete = !!state.form && [...state.form.elements].some(f => f.willValidate && !f.validity.valid);
+    info.incomplete = !!state.form && [...formValue(state.form,'elements')].some(f => f.willValidate && !f.validity.valid);
     return info;
 }""".replace("SCOPE", _SCOPE).replace("AGREEMENT_LABEL", AGREEMENT_LABEL)
 
@@ -196,11 +233,24 @@ def unsafe_login_label(text):
     return bool(WRITE_CONTROL.search(text) or OTHER_ACCOUNT.search(text))
 
 
-def check_write(info, name, *, via_label=False):
-    """独立检查快照名称和实时名称，不能用查询、登录或页面提示覆盖写操作。"""
+def check_write(info, name, *, via_label=False, test_entry=False):
+    """检查实际控件与声明目标。测试模式可展开表单外的编辑菜单或弹窗，仍不给它提交权限。"""
     text = labels("\n".join((name, info["label"], info["submitLabel"])))
+    read_form = (not info.get("privateForm") and info.get("formLabels")
+                 and all(_READ_CONTROL.search(labels(s)) and not unsafe_login_label(labels(s)) for s in info["formLabels"]))
+    if read_form and info.get("filterName") is not None:
+        text = labels(name + "\n" + info["filterName"])
     # 清空查询条件不等于重置身份。不能用“查看”等字眼覆盖注册、改密的信号。
     account_text = text.casefold().replace("reset filters", "").replace("resetfilters", "").replace("重置条件", "")
+    if (read_form and info.get("resetFilter") and name.strip().casefold() in ("重置", "reset")
+            and all(label.strip().casefold() in ("", "重置", "reset") for label in (info["label"], info["submitLabel"]))):
+        account_text = ""
+    if (test_entry and info.get("editorEntry") and not info["same"] and _OPEN_EDITOR.match(name.strip())
+            and not _EDITOR_RISK.search(text) and not _AUTH_ENTRY.search(text)):
+        # 只去掉入口名称开头的“编辑”。实际标签的保存、删除等附加语义及目标仍会被拒绝。
+        text = "\n".join(_OPEN_EDITOR.sub("", normalize("NFKC", part).strip())
+                         for part in (name, info["label"], info["submitLabel"]))
+        text = labels(text)
     if (WRITE_CONTROL.search(text) or OTHER_ACCOUNT.search(account_text) or info["download"]
             or write_target(info["href"]) or write_target(info["action"])):
         raise ControlDenied("已跳过可能改变业务数据的控件。请选择本次登录、导航或只读查询的实际入口。")
@@ -229,12 +279,16 @@ def auth_entry(text):
 
 
 def read_access(info, text, action, role, value):
-    """返回是否需要只读查询请求；纯导航、切换、展开和输入不附带提交权限。"""
+    """进入编辑区只能导航，不借查询授权发 POST。编辑区输入和选择仍要由授权后的执行器处理。"""
     if info["privateForm"] and info["native"]:
         raise ControlDenied("尚不能核实该登录表单与本机身份的关联，请在原运行确认登录方式与字段。")
+    if info.get("editArea") and not info["privateForm"] and not info["same"] and (
+            action in {"fill", "select", "set_slider", "press"} or role in {"radio", "checkbox", "switch", "option"}):
+        raise ControlDenied("业务编辑区输入或切换可能直接保存。请在功能测试中先用 plan_function 核对本机授权。")
     if action == "press" and value not in {"Enter", "Space"}:
         return False
-    if action in {"hover", "fill", "select", "set_slider"} or role in {"tab", "menuitem", "combobox", "option", "slider", "figure"} or info["expanded"]:
+    if (info.get("editorEntry") or action in {"hover", "fill", "select", "set_slider"}
+            or role in {"tab", "menuitem", "combobox", "option", "slider", "figure"} or info["expanded"]):
         return False
     if info["searchSubmit"] or _READ_CONTROL.search(text) or (
             info["implicit"] and info["formLabels"] and all(_READ_CONTROL.search(labels(s)) for s in info["formLabels"])):

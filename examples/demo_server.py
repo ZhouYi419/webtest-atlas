@@ -10,7 +10,7 @@ from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 
 PUBLIC_PAGE = Path(__file__).with_name("demo") / "index.html"
@@ -18,6 +18,8 @@ PUBLIC_PAGE = Path(__file__).with_name("demo") / "index.html"
 DEMO_ACCOUNT = "atlas-demo"
 DEMO_PASSWORD = "atlas-demo-only"
 COOKIE_NAME = "atlas_demo_session"
+APPLICATIONS = (("DEMO-001", "待处理"), ("DEMO-002", "已通过"), ("DEMO-003", "待处理"),
+                ("DEMO-004", "待处理"), ("DEMO-005", "已驳回"))
 
 
 class DemoServer(ThreadingHTTPServer):
@@ -25,7 +27,7 @@ class DemoServer(ThreadingHTTPServer):
 
     def __init__(self, address, mode: str, lifetime: int, account: str, password: str,
                  other_account: str = "", other_password: str = ""):
-        """指定合成账号、会话有效秒数，以及正常、人工确认或权限不足的验收模式。"""
+        """初始化演示身份和隔离数据。查询错误只能由本机运行配置打开。"""
         if mode not in {"normal", "challenge", "forbidden"} or lifetime < 1:
             raise ValueError("示例站模式无效，或会话秒数小于 1。")
         if not account or not password:
@@ -35,6 +37,7 @@ class DemoServer(ThreadingHTTPServer):
         self.account = account
         self.password = password
         self.accounts = {account: password}
+        self.query_fault = os.environ.get("WEBTEST_ATLAS_DEMO_QUERY_FAULT") == "1"
         if other_account and other_password and other_account != account:
             self.accounts[other_account] = other_password
         self.sessions: dict[str, tuple[float, str, str]] = {}
@@ -124,13 +127,52 @@ class DemoHandler(BaseHTTPRequestHandler):
                   '<button type="submit">登录</button></form>',
                   HTTPStatus.UNAUTHORIZED if invalid else HTTPStatus.OK)
 
+    def applications(self, address, base):
+        """公开和受保护的合成列表共用查询逻辑。详情、重置与翻页都留在原访问范围。"""
+        if address.path != base:
+            key = address.path.removeprefix(base + "/")
+            if key not in dict(APPLICATIONS):
+                self.respond(HTTPStatus.NOT_FOUND)
+                return
+            self.page("申请详情", f'<dl><dt>申请编号</dt><dd>{key}</dd><dt>状态</dt><dd>{dict(APPLICATIONS)[key]}</dd></dl>'
+                      f'<a href="{base}">返回申请管理</a>')
+            return
+        params = parse_qs(address.query)
+        number = params.get("number", [""])[0][:64]
+        status = params.get("status", [""])[0][:16]
+        page = params.get("page", ["1"])[0]
+        page = int(page) if page in ("1", "2", "3") else 1
+        selected = [row for row in APPLICATIONS if (not number or number == row[0]) and (not status or status == row[1])]
+        if self.server.query_fault and (number or status):
+            selected.insert(0, next(row for row in APPLICATIONS if row not in selected))
+        options = "".join(f'<option{" selected" if value == status else ""}>{value}</option>'
+                          for value in dict.fromkeys(row[1] for row in APPLICATIONS))
+        rows = "".join(f'<tr><td><a href="{base}/{key}">{key}</a></td><td>{state}</td></tr>'
+                       for key, state in selected[(page - 1) * 2:page * 2])
+        empty = "" if rows else '<p role="status">暂无匹配的申请</p>'
+        nav = f'<span aria-current="page">第 {page} 页</span>'
+        if page * 2 < len(selected):
+            link = urlencode({"number": number, "status": status, "page": page + 1})
+            nav += f' <a href="{base}?{escape(link)}">下一页</a>'
+        self.page("申请管理", f'<form action="{base}" method="get">'
+                  f'<label for="number">申请编号</label><input id="number" name="number" value="{escape(number)}">'
+                  '<label for="status">状态</label><select id="status" name="status">'
+                  f'<option value="">全部</option>{options}</select> <button>查询</button> '
+                  f'<a href="{base}">重置</a></form>'
+                  '<table><thead><tr><th>申请编号</th><th>状态</th></tr></thead>'
+                  f'<tbody>{rows}</tbody></table>{empty}{nav}')
+
     def do_GET(self):
-        """公开首页用于原有读取验收；挑战页与受保护页均核验服务端会话。"""
+        """公开合成列表与详情供只读查询验收；旧挑战页和受保护页仍核验会话。"""
+        address = urlsplit(self.path)
         if self.path == "/":
             self.respond(HTTPStatus.OK, PUBLIC_PAGE.read_bytes())
+        elif address.path == "/applications" or address.path.startswith("/applications/"):
+            self.applications(address, "/applications")
         elif self.path == "/login":
             self.login_form()
-        elif self.path in {"/app", "/challenge", "/requests/demo-001"}:
+        elif (self.path in {"/app", "/challenge", "/requests/demo-001"} or address.path == "/app/applications"
+              or address.path.startswith("/app/applications/")):
             state = self.server.session_state(self.cookie_token())
             if not state:
                 self.respond(HTTPStatus.FOUND, location="/login")
@@ -144,12 +186,15 @@ class DemoHandler(BaseHTTPRequestHandler):
                 self.respond(HTTPStatus.FOUND, location="/app")
             elif self.server.mode == "forbidden":
                 self.page("权限不足", "<p>此账号没有查看申请列表的权限。</p>", HTTPStatus.FORBIDDEN)
+            elif address.path.startswith("/app/applications"):
+                self.applications(address, "/app/applications")
             else:
                 account = self.server.session_account(self.cookie_token())
                 title = "申请列表"
                 if self.path == "/requests/demo-001":
                     title = "申请详情 · 经办视图" if account == self.server.account else "申请详情 · 复核视图"
-                self.page(title, f'<p>当前账号 <strong id="account">{escape(account)}</strong></p>')
+                link = '<a href="/app/applications">申请管理</a>' if self.path == "/app" else ""
+                self.page(title, f'<p>当前账号 <strong id="account">{escape(account)}</strong></p>{link}')
         else:
             self.respond(HTTPStatus.NOT_FOUND)
 

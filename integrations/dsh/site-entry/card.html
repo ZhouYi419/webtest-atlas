@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>站点登录</title>
+  <title>站点任务确认</title>
   <link rel="stylesheet" href="/atlas-private/card.css">
   <script defer src="/atlas-private/card-theme.js"></script>
   <script defer src="/atlas-private/card.js"></script>
@@ -37,6 +37,17 @@
           <p id="receiver-impact"></p>
           <p id="receiver-note"></p>
         </div>
+        <section id="test-scope" hidden>
+          <dl class="receiver-route">
+            <dt>对象</dt><dd><strong id="test-object"></strong></dd>
+            <dt>操作</dt><dd><span id="test-action"></span>
+              <details><summary id="test-count"></summary><ol id="test-operations"></ol></details>
+            </dd>
+            <dt>接收方</dt><dd><code id="test-receiver" dir="ltr"></code></dd>
+            <dt>恢复</dt><dd id="test-recovery"></dd>
+          </dl>
+          <p id="test-note"></p>
+        </section>
         <div class="reuse-summary" id="summary" hidden>
           <span class="option-icon" data-icon="user" aria-hidden="true"></span>
           <div><strong></strong><small></small></div>
@@ -65,7 +76,7 @@
           <label class="field" id="code-field" hidden><span>验证码</span><input id="code" type="password" maxlength="64" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="输入收到的验证码" aria-describedby="note"></label>
         </div>
         <p class="alert" id="note"></p>
-        <output class="alert" role="status" aria-live="polite">正在读取本机登录任务…</output>
+        <output class="alert" role="status" aria-live="polite">正在读取本机任务…</output>
       </div>
       <footer class="card-footer" id="actions" hidden>
         <p class="footer-note" id="private-note">账号与密码仅在本机处理</p>

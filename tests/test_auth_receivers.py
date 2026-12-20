@@ -151,6 +151,88 @@ def test_distinct_issuer(tmp_path, monkeypatch, purpose):
 
 
 @pytest.mark.browser
+@pytest.mark.parametrize("status", [200, 503, None])
+def test_late_login_response_is_observed_once(monkeypatch, status):
+    """原登录超出单步观察窗口后再返回成功、失败或断连。只记录原请求一次，禁止借此继续发起 POST。"""
+    from threading import Event
+    from webtest_atlas import agent_browser
+
+    monkeypatch.setenv("WEBTEST_ATLAS_HEADED", "0")
+    monkeypatch.setattr(agent_browser, "_OBSERVE_RENDER_SECONDS", .35)
+    release = Event()
+
+    def delayed():
+        """在首次提交步骤结束后放行响应，不自动重定向或补发。"""
+        release.wait(8)
+        return (status, {}, "") if status else None
+
+    markup = f"""<head><script></script></head><form onsubmit="return false">{FIELDS}
+        <button type=button onclick="fetch('/session',{{method:'POST'}}).then(r=>{{
+          if (r.ok) document.body.innerHTML='<aside><button>菜单</button></aside><main></main>'
+        }}).catch(()=>null)">登录</button></form>"""
+    with website({"/": (200, {}, markup), "/session": delayed}) as (source, visits), ExitStack() as stack:
+        worker = _Session(stack)
+        first = worker.start(source, login_method="password", explore=True, testing=True)
+        fields = {"username_ref": ref(first, "用户名"), "password_ref": ref(first, "口令")}
+        owner = worker.inspect(**fields)
+        filled = worker.fill_private("synthetic", secrets.token_hex(12), owner, **fields)
+        try:
+            submitted = worker.action("submit_login", ref(filled, "登录"))
+            assert submitted["login_transport"] == {"state": "pending"} and worker.login_posts is None
+        finally:
+            release.set()
+        observed = worker.observe(wait_seconds=2)
+        expected = {"state": "response", "http_status": status} if status else {"state": "failed"}
+        assert observed["login_transport"] == expected
+        assert (observed["render"]["signal"] == "navigation") == (status == 200)
+        assert "login_transport" not in worker.observe()
+        worker._active().evaluate("fetch('/extra',{method:'POST'}).catch(()=>null)")
+        assert [path for method, path in visits if method == "POST"] == ["/session"]
+
+
+@pytest.mark.browser
+def test_login_navigation_does_not_prove_main_ready(tmp_path, monkeypatch):
+    """登录后主区为空时侧栏仍能悬停。遮挡、登录框与目标页残留的相同侧栏都不能让主区提前就绪。"""
+    from webtest_atlas import agent_browser
+    from webtest_atlas.browser_tasks import render_feedback
+
+    monkeypatch.setenv("WEBTEST_ATLAS_HEADED", "0")
+    monkeypatch.setattr(agent_browser, "_OBSERVE_RENDER_SECONDS", .6)
+    pages, api = {}, {}
+    with website(pages) as (source, requests), website(api) as (target, visits), ExitStack() as stack:
+        _, scope = registration(tmp_path, source, target)
+        pages["/"] = (200, {}, f'<form method=post action="{target}/session">{FIELDS}<button>进入</button></form>')
+        shell = """<aside><img style="cursor:pointer;width:32px;height:32px" alt="我的菜单"
+            onpointerover="document.querySelector('a').hidden=false"><a hidden href="/devices">设备管理</a></aside>
+            <main></main><script>document.title='工作台'</script>"""
+        pages["/app"] = (500, {}, shell)
+        pages["/devices"] = (200, {}, shell)
+        api["/session"] = (303, {"Location": source + "/app"}, "")
+        worker = _Session(stack)
+        first = worker.start(source, login_method="password", explore=True, testing=True)
+        fields = {"username_ref": ref(first, "用户名"), "password_ref": ref(first, "口令")}
+        owner = worker.inspect(**fields)
+        filled = worker.fill_private("synthetic", secrets.token_hex(12), owner, receiver_scope=scope, **fields)
+        dashboard = worker.action("submit_login", ref(filled, "进入"))
+        assert dashboard["render"]["signal"] == "navigation", dashboard["render"]
+        assert dashboard["render"]["http_status"] == 500 and "主区尚未出现" in render_feedback(dashboard)
+        assert worker.submission_pending and not worker.business_origin
+        page = worker._active()
+        for overlay in ('<div style="position:fixed;inset:0;z-index:10"></div>', '<input type=password>'):
+            page.evaluate("s=>document.body.insertAdjacentHTML('beforeend',s)", overlay)
+            assert worker._render_signal(page)[0] == "main_pending"
+            page.evaluate("document.body.lastElementChild.remove()")
+        worker.export_state()
+        menu = worker.action("hover", ref(worker.observe(), "我的菜单"))
+        assert menu["render"]["signal"] == "navigation"
+        target_page = worker.action("click", ref(menu, "设备管理"))
+        assert target_page["render"]["signal"] == "main_pending"
+        page.evaluate("document.querySelector('main').innerHTML='<input aria-label=设备>'")
+        assert worker.observe()["render"]["signal"] == "interactive"
+        assert visits == [("POST", "/session")] and requests.count(("GET", "/devices")) == 1
+
+
+@pytest.mark.browser
 def test_login_landing_can_render_after_http_error(tmp_path, monkeypatch):
     """认证成功进入带脚本的 500 空壳，等到菜单出现，核对前不能重开并重复登录。"""
     monkeypatch.setenv("WEBTEST_ATLAS_HEADED", "0")

@@ -10,6 +10,7 @@ const publicFiles = new Map([['/card', ['card.html', 'text/html']], ['/card.js',
   ['/account-command.mjs',['account-command.mjs','text/javascript']]])
 const composerStyle = readFileSync(new URL('composer.css',import.meta.url),'utf8')
 const cardStyle = readFileSync(new URL('card.css',import.meta.url),'utf8')
+const reportStyle = readFileSync(new URL('report.css',import.meta.url),'utf8')
 
 // 宿主的工具守卫同步通过私有管道核对会话，结果不进入模型上下文。
 function browserReply(action, session, run, account_ref) {
@@ -37,7 +38,7 @@ export function ownsAccountRef(session, ref) {
   return browserReply('owns_account_ref', session, undefined, ref)?.status === 'bound'
 }
 
-// 单次子进程以私有管道接收字段；命令行、错误回显及 DSH 工具参数不承载账号或密码。
+// 私有管道只按已核实的动作分配回执上限。图片一次一张，不混入模型工具及账号卡。
 function localInput(data) {
   return new Promise((resolve, reject) => {
     const project = process.env.ATLAS_PROJECT
@@ -51,7 +52,8 @@ function localInput(data) {
     child.stdin.on('error', fail)
     child.stdout.setEncoding('utf8').on('data', chunk => {
       output += chunk
-      if (output.length > 128000) child.kill()
+      const limit = data.action === 'report_image' ? 2700000 : data.action === 'report' ? 750000 : 128000
+      if (output.length > limit) child.kill()
     })
     child.on('close', code => {
       if (code !== 0) return fail()
@@ -75,12 +77,25 @@ async function body(req) {
   return data
 }
 
-// 会话卡只接受守卫核实过的站点任务；当前卡结束后再从运行库找同一会话的其他等待项。
+// 会话卡、停止和结果都以宿主核实的任务为准。网页不能登记结果、指定文件或销毁会话。
 export function privateCards(ctx, input = localInput) {
   const active = new Map()
+  const reports = new Map()
+  // 同一会话可能渲染多轮历史，合并索引读取，登记结果后失效以便后续调用取得最新记录。
+  function reportIndex(session) {
+    if (!reports.has(session)) {
+      if (reports.size >= 64) reports.delete(reports.keys().next().value)
+      const pending = input({action:'report_index',session}).catch(error => {
+        if (reports.get(session) === pending) reports.delete(session)
+        throw error
+      })
+      reports.set(session,pending)
+    }
+    return reports.get(session)
+  }
   // 首页同时装载追问卡样式及编辑区守卫；客户端组件失载时仍挡住会记录草稿的编辑器。
   ctx.inject(['tools'], scope => {
-    scope.on('webserver/index-inject', rows => rows.push({kind:'style',text:composerStyle},{kind:'style',text:cardStyle}))
+    scope.on('webserver/index-inject', rows => rows.push({kind:'style',text:composerStyle},{kind:'style',text:cardStyle + '\n' + reportStyle}))
   })
   // 保存同一次本机查询的承诺；晚到的旧请求不能清除随后新绑定的任务。
   const runFor = session => {
@@ -120,10 +135,27 @@ export function privateCards(ctx, input = localInput) {
           res.writeHead(403).end()
           return
         }
-        const {session, run, action, instruction, request_id, card_id, decision, rule_id, method, account, username, alias, password, reuse, code} = await body(req)
+        const {session, run, action, instruction, request_id, card_id, decision, rule_id, method, account, username, alias, password, reuse, code, turn, number, index} = await body(req)
         if (typeof session !== 'string' || !/^[\w-]{1,128}$/u.test(session)) {
           res.writeHead(400).end()
           return
+        }
+        if (action === 'reports' || action === 'report_image') {
+          if (!Number.isSafeInteger(turn) || turn < 0) return res.writeHead(400).end()
+          const {views} = await reportIndex(session)
+          const ids = views.filter(([seq])=> seq === turn).map(([,id])=>id)
+          if (action === 'reports') {
+            const results = await Promise.all(ids.map(id=>input({action:'report',session,turn,run:id})))
+            return res.writeHead(200, {'content-type':'application/json; charset=utf-8'}).end(JSON.stringify({
+              reports:results.filter(item=>item?.status==='report'),
+            }))
+          }
+          if (!ids.includes(run) || !Number.isSafeInteger(number) || !Number.isSafeInteger(index)) {
+            return res.writeHead(403).end()
+          }
+          const result = await input({action,session,run,turn,number,index})
+          if (result?.status !== 'image') return res.writeHead(404).end()
+          return res.writeHead(200, {'content-type':'image/png'}).end(Buffer.from(result.png,'base64'))
         }
         if (action === 'receivers' || action === 'revoke_receiver') {
           // 只传本地规则标识，接收方和范围由原会话的部署记录决定。
@@ -204,6 +236,29 @@ export function privateCards(ctx, input = localInput) {
     if (!slot) return
     const card = await slot.catch(() => null)
     if (card?.run === run && active.get(session) === slot) active.delete(session)
+  }
+  // 归档时撤卡。原启动结果晚到时沿用归档时刻，不能撤掉解除归档后重新创建的卡片。
+  bind.dispose = async (session,disposed_at,late) => {
+    if (!late) {
+      active.delete(session)
+      reports.delete(session)
+    }
+    await Promise.resolve()
+    const result = await input({action:'dispose_session',session,disposed_at})
+    if (result.status !== 'closed') throw new Error('无法确认浏览器已停止。')
+  }
+  // 只在宿主已取得确定的工具结果后登记对应回复。网页接口没有 bind_report 动作。
+  bind.report = (session, turn, run) => {
+    if (!Number.isSafeInteger(turn) || turn < 0) return
+    const previous = reports.get(session)
+    const binding = Promise.resolve(previous).catch(()=>null)
+      .then(()=>input({action:'bind_report',session,turn,run}))
+      .then(()=>input({action:'report_index',session}))
+      .catch(() => {
+        if (reports.get(session) === binding) reports.delete(session)
+        return {views:[]}
+      })
+    reports.set(session,binding)
   }
   return bind
 }

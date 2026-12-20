@@ -6,6 +6,31 @@ const entry = 'http://127.0.0.1:3032/case'
 const identifier = 'synthetic-local-user'
 const password = 'synthetic-local-password'
 
+test('明确的数字用户名、联系方式和带密码的账号仍走私密输入，编号不放行其他秘密', () => {
+  for (const [label,value] of [['用户名 2','2'],['账号：2','2'],['账号“2”','2'],['用账号 02','02'],
+    ['用账号 13800001234','13800001234'],['用账号 2a','2a']]) {
+    const parsed = prepareComposerText('登录星槐，' + label + ' 密码登录')
+    assert.equal(parsed.identifier,value)
+    assert.ok(parsed.publicText.includes('〔本机账号〕'))
+  }
+  const login = prepareComposerText('登录星槐，使用账号 2 密码 synthetic-pass')
+  assert.equal(login.identifier,'2')
+  assert.equal(login.password,'synthetic-pass')
+  assert.ok(!login.publicText.includes('synthetic-pass'))
+  assert.ok(prepareComposerText('用账号 2 密码登录，token:private').reason)
+  const restored = '请测试偏好设置，使用账号 2 的已验证会话，恢复来源运行号 099ade21-1419-4fa1-8054-d8c19cfaf045'
+  assert.equal(prepareComposerText(restored).command,restored)
+  for (const other of ['使用账号 74105929','用账号 sample_qa','另用 ops@example.test']) {
+    assert.ok(prepareComposerText('用账号 2 密码登录星槐，' + other + ' 登录青河').reason)
+  }
+  const scoped = prepareComposerText('登录星槐（生产环境，https://example.test/login）的个人中心。账号 2 密码 synthetic-pass')
+  assert.equal(scoped.entry_url,'https://example.test/login')
+  assert.equal(scoped.identifier,'2')
+  for (const suffix of ['', '，账号 demo 密码 synthetic-pass']) {
+    assert.ok(prepareComposerText('登录 https://example.test/订单（旧）?session=synthetic-session' + suffix).reason)
+  }
+})
+
 test('口令与任务边界不明时留在本机，明确分隔或引用后保留原值和目标', () => {
   const prefix = '登录 ' + entry + ' 账号demo001 密码'
   const task = '然后看看【个人中心】'

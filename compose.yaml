@@ -7,10 +7,22 @@ services:
       - "127.0.0.1:${WEBTEST_ATLAS_DEMO_PORT:-18765}:8080"
     environment:
       WEBTEST_ATLAS_DEMO_MODE: ${WEBTEST_ATLAS_DEMO_MODE:-normal}
+      WEBTEST_ATLAS_DEMO_QUERY_FAULT: ${WEBTEST_ATLAS_DEMO_QUERY_FAULT:-0}
       WEBTEST_ATLAS_DEMO_SESSION_SECONDS: ${WEBTEST_ATLAS_DEMO_SESSION_SECONDS:-3600}
       WEBTEST_ATLAS_DEMO_ACCOUNT: ${WEBTEST_ATLAS_DEMO_ACCOUNT:-atlas-demo}
       WEBTEST_ATLAS_DEMO_PASSWORD: ${WEBTEST_ATLAS_DEMO_PASSWORD:-atlas-demo-only}
       WEBTEST_ATLAS_DEMO_OTHER_ACCOUNT: ${WEBTEST_ATLAS_DEMO_OTHER_ACCOUNT:-}
       WEBTEST_ATLAS_DEMO_OTHER_PASSWORD: ${WEBTEST_ATLAS_DEMO_OTHER_PASSWORD:-}
+    volumes:
+      - ./examples:/srv/atlas:ro
+  functional:
+    profiles: ["functional"]
+    image: ${WEBTEST_ATLAS_DEMO_IMAGE:-python:3.13-alpine}
+    entrypoint: ["python", "-B", "/srv/atlas/functional_site.py"]
+    ports:
+      - "127.0.0.1:${WEBTEST_ATLAS_FUNCTION_PORT:-18766}:8080"
+    environment:
+      ATLAS_COMPOSE: "1"
+      ATLAS_FAULT: ${WEBTEST_ATLAS_FUNCTION_FAULT:-}
     volumes:
       - ./examples:/srv/atlas:ro

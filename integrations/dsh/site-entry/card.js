@@ -8,11 +8,16 @@ const methodOptions = [...document.querySelectorAll('[data-method]')]
 const names = {password:'密码登录',verification_code:'验证码登录'}
 let card, method, quick = false, sending = false
 let expiryTimer
-// 把实际卡片高度回传给当前会话，内容展开时无需固定空白区。
-new ResizeObserver(() => {
-  const height = Math.ceil(document.querySelector('main').getBoundingClientRect().height) + 8
-  parent.postMessage({type:'atlas-detail-size',run,height},location.origin)
-}).observe(document.querySelector('main'))
+// 功能授权卡按内容测量，较矮的屏幕在卡内滚动，保留固定标题和操作区。
+const sizeObserver = new ResizeObserver(() => {
+  const testing = card?.purpose === 'test_changes'
+  const body = document.querySelector('.card-body')
+  const extra = testing ? Math.max(0,body.scrollHeight-body.clientHeight) : 0
+  const height = Math.ceil(document.querySelector('main').getBoundingClientRect().height) + extra + 8
+  parent.postMessage({type:'atlas-detail-size',run,height,testing},location.origin)
+})
+sizeObserver.observe(document.querySelector('main'))
+sizeObserver.observe(field('test-scope'))
 
 // 仅向已认证的同源本机端点提交需要的字段。重复回执沿用同一张卡的编号。
 async function request(action, fields = {}) {
@@ -65,7 +70,7 @@ function loadAccounts() {
 
 // 每次切换只显示当前方式、身份仍缺的字段；明确方式时不能借“沿用”跳过实际验证。
 function render() {
-  if (card.purpose === 'receiver') {
+  if (card.purpose === 'receiver' || card.purpose === 'test_changes') {
     field('once-receiver').disabled = sending
     field('remember-receiver').disabled = sending
     return
@@ -152,9 +157,59 @@ function receiverCard() {
 }
 
 
+// 只展示当前运行真实识别的业务对象。站点文案经 textContent 输出，不能修改授权字段。
+function testCard() {
+  document.querySelector('main').classList.add('scope-card')
+  showTarget({site:card.site_name, environment:card.environment, host:new URL(card.source).host, account:card.account_label})
+  field('emblem').dataset.icon = 'receiver'
+  field('title').textContent = card.production ? '允许本次修改生产数据吗？' :
+    card.conversation ? '允许发送测试消息吗？' : '允许修改测试数据吗？'
+  field('test-object').textContent = card.module + ' · ' + card.target
+  field('test-action').textContent = card.restore_run_id
+    ? '仅恢复「' + card.fields.join('、') + '」并重新核对。来源运行 ' + card.restore_run_id
+    : card.conversation
+    ? '在「' + card.fields.join('、') + '」发送两轮合成消息，核对同一会话中的回复。'
+    : '测试' + card.fields.join('、') + '。' + (card.automatic ? '更改时会自动保存。' : '提交后重读，输入或失焦也可能保存。') +
+      (card.upload ? '选择文件时可能立即上传。' : '')
+  field('test-count').textContent = card.depth + '测试 · 查看 ' + card.count + ' 项操作'
+  field('test-operations').replaceChildren(...card.operations.map(name => {
+    const li = document.createElement('li')
+    li.textContent = name
+    return li
+  }))
+  field('test-receiver').textContent = card.receiver + (card.explicit_target ? '' : '（仅限同源且字段匹配的请求）')
+  field('test-recovery').textContent = card.restore_run_id
+    ? '已核对原账号、记录和上次测试样本。发现其他修改就停止。'
+    : card.conversation
+    ? '测试消息可能留在业务会话中，不会自动删除历史。'
+    : '逐项还原并复查，发现其他修改就停止。' + (card.upload ? '服务器可能留存临时文件。' : '')
+  field('test-note').textContent = card.remember ? '仅同站、同环境、同账号、同对象和操作可复用。' : ''
+  field('skip').textContent = '仅只读'
+  field('remember-receiver').hidden = !card.remember || card.production
+  field('remember-receiver').textContent = '记住并允许'
+  field('once-receiver').textContent = '仅允许本次'
+  const warnings = []
+  if (card.production) warnings.push('生产数据将短时改变，其他用户可能看到变化。仅授权本次。')
+  if (card.prior) warnings.push('同一对象上次有待核实的变更。请先核对当前数据，本次不会沿用旧授权。')
+  if (warnings.length) showNote(warnings.join(''),'warning')
+  field('skip').focus({preventScroll:true})
+}
+
 // 使用服务端给出的实际截止时间。后台标签可能暂停计时，提交时还要再次检查。
 function expire(reason) {
   clearTimeout(expiryTimer)
+  if (card?.purpose === 'test_changes') {
+    card.expired = true
+    const budget = Date.now() >= Date.parse(card.deadline_at)
+    field('remember-receiver').hidden = true
+    field('once-receiver').hidden = budget
+    field('once-receiver').textContent = '重新核对'
+    field('skip').textContent = budget ? '查看已执行项' : '仅只读'
+    field('title').textContent = '原授权请求已失效'
+    showNote('')
+    showStatus(reason || '本轮测试已到期，未放行写入。','warning')
+    return
+  }
   if (card?.purpose === 'receiver') {
     card.expired = true
     field('remember-receiver').hidden = true
@@ -173,7 +228,7 @@ function expire(reason) {
   showStatus(reason || '探索时间已到，未接收输入。可在对话中继续探索，已有发现会保留。','warning')
 }
 
-// 获取本机待办的当前版本；卡片显示的目标来自该运行实际观察到的登录页面。
+// 获取当前待办，业务授权和认证共用操作区，不共用私有字段。
 async function load() {
   clearTimeout(expiryTimer)
   card = await request('card')
@@ -188,21 +243,26 @@ async function load() {
     return
   }
   const receiver = card.purpose === 'receiver'
-  document.querySelector('main').classList.toggle('receiver-card',receiver)
-  for (const id of ['shield','receiver','once-receiver','remember-receiver']) field(id).toggleAttribute('hidden', !receiver)
-  field('private-note').hidden = receiver
+  const testing = card.purpose === 'test_changes'
+  document.querySelector('main').classList.toggle('scope-card',testing)
+  document.querySelector('main').classList.toggle('receiver-card',receiver || testing)
+  for (const id of ['shield','once-receiver','remember-receiver']) field(id).toggleAttribute('hidden', !receiver && !testing)
+  field('receiver').hidden = !receiver
+  field('test-scope').hidden = !testing
+  field('private-note').hidden = receiver || testing
   field('skip').textContent = '取消'
   field('actions').hidden = false
   field('skip').disabled = false
-  field('login-submit').hidden = receiver
+  field('login-submit').hidden = receiver || testing
   showStatus('')
   if (receiver) receiverCard()
+  if (testing) testCard()
   if (card.deadline_at) {
     const remaining = Date.parse(card.deadline_at) - Date.now()
     if (remaining <= 0) return expire()
     expiryTimer = setTimeout(() => { if (!sending) expire() }, remaining)
   }
-  if (receiver) return
+  if (receiver || testing) return
   field('emblem').dataset.icon = card.purpose === 'verification_code' ? 'otp' : 'lock'
   if (card.purpose === 'verification_code') {
     showTarget({site:card.site_name,environment:card.environment,host:card.url,account:card.account_label})
@@ -228,15 +288,15 @@ async function load() {
   if (card.edit_identifier) field('username').focus()
 }
 
-// 本机卡回执只向父窗口发布运行号；丢失确认时以同一 card_id 再取结果。
+// 只向父窗口传运行号。业务批准不会提交账号字段，过期选择不能沿用为写入权限。
 async function submit(action,decision) {
   if (sending || !card?.card_id) return
   if (decision !== 'review' && action !== 'skip' && card.deadline_at && Date.now() >= Date.parse(card.deadline_at)) return expire()
   const initialFocus = document.activeElement
   const data = {card_id:card.card_id}
-  if (card.purpose === 'receiver') {
+  if (card.purpose === 'receiver' || card.purpose === 'test_changes') {
     if (action === 'submit') {
-      if (!decision || card.expired && decision !== 'review') return
+      if (!decision || card.expired && !['review','readonly'].includes(decision)) return
       data.decision = decision
     }
   } else if (action === 'submit' && card.purpose === 'verification_code') {
@@ -314,7 +374,14 @@ select.onchange = () => {
 form.onsubmit = event => { event.preventDefault(); submit('submit') }
 field('code').oninput = () => render()
 field('resend-code').onclick = () => submit('resend')
-field('skip').onclick = () => submit('skip')
+// 业务卡拒绝后保留只读任务。到期后只查历史，不再提交选择。
+field('skip').onclick = () => {
+  if (card?.purpose !== 'test_changes') return submit('skip')
+  if (card.deadline_at && Date.now() >= Date.parse(card.deadline_at)) {
+    return parent.postMessage({type:'atlas-detail-complete',run,resumeBrowser:false},location.origin)
+  }
+  return submit('submit','readonly')
+}
 field('remember-receiver').onclick = () => submit('submit','remember')
 field('once-receiver').onclick = () => submit('submit',card?.expired ? 'review' : 'once')
 load().catch(() => { showStatus('无法读取本机登录任务，请刷新对话重试。','error') })

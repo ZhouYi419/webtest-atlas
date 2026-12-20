@@ -10,7 +10,7 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from playwright.sync_api import Error, Locator, Page, Request, Route, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 from .browser import PageFailure
-from .browser_controls import AGREEMENT_STATE, OTHER_ACCOUNT, PANEL_METHOD, labels, unsafe_login_label, write_target
+from .browser_controls import AGREEMENT_STATE, FORM_NATIVE, OTHER_ACCOUNT, PANEL_METHOD, labels, unsafe_login_label, write_target
 from .site_config import _path
 
 
@@ -510,17 +510,16 @@ def wait_for_login_button(button: Locator, timeout_ms: int) -> None:
 
 
 def login_form_action(page: Page, *, include_hidden_submit: bool = False) -> str | None:
-    """有原生表单时读取实际按钮的提交设置；脚本登录可在点按钮时确认请求。"""
+    """核对原生表单与按钮的提交设置，同名隐藏字段不能改变登录来源和目标窗口判断。"""
     controls = login_controls(page, include_hidden_submit=include_hidden_submit)
     if controls is None:
         return None
     submit = controls[2]
-    observed = submit.evaluate("""el => {
+    observed = submit.evaluate("""el => {""" + FORM_NATIVE + """
         const form = el.closest('form');
         if (!form) return null;
-        return {action: el.hasAttribute('formaction') ? el.formAction : form.action,
-                target: el.hasAttribute('formtarget') ? el.formTarget : form.target,
-                post: el.type === 'submit' && (el.hasAttribute('formmethod') ? el.formMethod : form.method) === 'post'};
+        const {action,method,dest} = formSubmission(form,el);
+        return {action,target:dest,post:el.type==='submit' && method==='post'};
     }""")
     if observed is None:
         return None

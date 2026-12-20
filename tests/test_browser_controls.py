@@ -10,7 +10,7 @@ from test_landing import website
 from webtest_atlas.agent_browser import BrowserTaskError, _Session, browser_action
 from webtest_atlas.agent_transport import ControlDenied
 from webtest_atlas.browser_tasks import login_transport_feedback
-from webtest_atlas.landing import login_controls, switch_password_mode
+from webtest_atlas.landing import PageFailure, login_controls, login_form_action, switch_password_mode
 
 pytestmark = pytest.mark.browser
 FIELDS = """<label>用户名<input autocomplete=username name=login></label>
@@ -29,6 +29,32 @@ def login_page(markup, *, explore=True, status=200):
         source = worker.inspect(**fields)
         filled = worker.fill_private("fixture-only", secrets.token_hex(14), source, **fields)
         yield worker, filled, visits
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_form_controls_named_like_native_properties(monkeypatch, override):
+    """与原生属性同名的字段不能使合法提交报错，也不能掩盖实际跨站目标或覆盖按钮声明。"""
+    monkeypatch.setenv("WEBTEST_ATLAS_HEADED", "0")
+    hidden = "".join(f'<input type="hidden" name="{name}" value="wrong">'
+                     for name in ("id", "action", "method", "target", "elements"))
+    attrs = 'method=get action=/other target=_blank' if override else 'method=post action=/session'
+    button = 'formmethod=post formaction=/session formtarget=_self' if override else ''
+    markup = f'<form {attrs}>{hidden}{FIELDS}<button {button}>登录</button></form>'
+    with login_page(markup) as (worker, filled, visits):
+        page = worker._active()
+        assert login_form_action(page) == page.url.rstrip("/") + "/session"
+        result = worker.action("submit_login", ref(filled, "登录"))
+        assert "仅合成用户可见" in result["snapshot"]
+        assert [path for method, path in visits if method == "POST"] == ["/session"]
+    with website({}) as (other, external):
+        markup = markup.replace("/session", other + "/session")
+        with login_page(markup) as (worker, filled, visits):
+            with pytest.raises(PageFailure) as exc:
+                login_form_action(worker._active())
+            assert exc.value.code == "out_of_scope"
+            with pytest.raises(ControlDenied):
+                worker.action("submit_login", ref(filled, "登录"))
+            assert not external and not any(method == "POST" for method, _ in visits)
 
 
 @pytest.mark.parametrize(("label", "action"), [
@@ -137,6 +163,30 @@ def test_search_landmark_and_localized_button(monkeypatch):
             assert ("POST", "/unknown") not in visits
             result = browser_action(handle, "click", ref=ref(page, "Rechercher"))
             assert "已查到结果" in result["snapshot"] and visits.count(("POST", "/lookup")) == 1
+
+
+def test_read_filter_reset_and_unsafe_business_actions(monkeypatch):
+    """状态筛选允许带有审批术语。真正的驳回、保存和重置密码仍在派发前拒绝。"""
+    monkeypatch.setenv("WEBTEST_ATLAS_HEADED", "0")
+    markup = """<form action=/list method=get><label>状态<select name=state>
+        <option value="">全部</option><option value="rejected">已驳回</option></select></label>
+        <button>查询</button><button type=reset>重置</button></form>
+        <form action=/decision method=post><button>驳回</button><button>保存</button>
+        <button>重置密码</button></form>
+        <form action=/save><select aria-label=修改审批结果 onchange="fetch('/save')">
+        <option>通过</option><option>驳回</option></select><button>查询</button></form>"""
+    with website({"/": (200, {}, markup)}) as (origin, visits), running(origin, explore=True) as (handle, page):
+        page = browser_action(handle, "select", ref=ref(page, "状态"), value="已驳回")
+        assert "已驳回" in page["snapshot"]
+        page = browser_action(handle, "click", ref=ref(page, "重置"))
+        for name in ("驳回", "保存", "重置密码", "修改审批结果"):
+            with pytest.raises(ControlDenied):
+                if name == "修改审批结果":
+                    browser_action(handle, "select", ref=ref(page, name), value="驳回")
+                else:
+                    browser_action(handle, "click", ref=ref(page, name))
+            page = browser_action(handle, "observe")
+        assert not any(method == "POST" or path.startswith(("/decision", "/save")) for method, path in visits)
 
 
 def test_linked_authentication_panel_and_legacy_submit(monkeypatch):

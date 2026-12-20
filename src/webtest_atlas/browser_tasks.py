@@ -4,15 +4,20 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timedelta
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from time import monotonic
 from uuid import uuid4
 
 from . import agent_browser as browser
 from . import query_knowledge as knowledge_store
+from . import functional_tests, query_testing
+from .agent_transport import WorkerTimeout
+from .query_report import summary_text
 from .browser import PageFailure
 from .landing import _origin, canonical_entry
 from .site_config import SiteConfigError, _seal, _unseal
-from .store import SiteSelectionError, _owner_exited, _process_stamp, _utc_now
+from .store import SiteSelectionError, Store, _owner_exited, _process_stamp, _utc_now
 from .task_accounts import LOGIN_METHODS, input_receipt, identity_for_username, is_contact_label, requested_label, saved_identity, selected_account
 
 
@@ -162,8 +167,8 @@ def exploration_row(db, run):
 
 
 def exploration_exhausted(state):
-    """展示、受理本机卡和执行动作都按同一运行的真实预算判断。"""
-    return bool(state and state["mode"] == "explore" and (
+    """探索和查询测试共用执行预算，普通任务没有步数上限。"""
+    return bool(state and state["step_limit"] is not None and (
         state["step_count"] >= state["step_limit"] or _utc_now() >= state["deadline_at"]
     ))
 
@@ -174,10 +179,12 @@ def exploration_unavailable(state):
 
 
 def exploration_reply(db, run, result):
-    """将已落库的探索进度补给本次工具结果，普通业务调用沿用原返回字段。"""
+    """报告当前预算和未完成项，已包含完整判定时保留原证据。"""
     progress = knowledge_store.exploration_progress(db, run)
     if progress is not None:
         result["exploration"] = progress
+    elif "test" not in result and (report := query_testing.test_report(db, run, summary=True)):
+        result["test"] = report
     return result
 
 
@@ -203,15 +210,15 @@ def task_goal(goal):
 
 
 def exploration_limits(mode, max_steps, max_seconds):
-    """普通任务沿用现有运行方式；探索预算有默认值并允许调用方在范围内修改。"""
+    """给多场景查询留出连续操作时间，沿用探索允许的最大预算。"""
     if mode == "task" and max_steps is None and max_seconds is None:
         return None, None
-    if mode != "explore":
-        raise SiteConfigError("探索预算仅适用于 mode=explore 的任务。")
-    steps = EXPLORATION_STEP_LIMIT if max_steps is None else max_steps
-    seconds = EXPLORATION_SECONDS if max_seconds is None else max_seconds
+    if mode not in ("explore", "test"):
+        raise SiteConfigError("步数和时间预算仅适用于探索和测试。")
+    steps = (120 if mode == "test" else EXPLORATION_STEP_LIMIT) if max_steps is None else max_steps
+    seconds = (900 if mode == "test" else EXPLORATION_SECONDS) if max_seconds is None else max_seconds
     if type(steps) is not int or type(seconds) is not int or not 1 <= steps <= 200 or not 1 <= seconds <= 1800:
-        raise SiteConfigError("探索步数需在 1–200，探索时间需在 1–1800 秒。")
+        raise SiteConfigError("步数需在 1–200，时间需在 1–1800 秒。")
     return steps, seconds
 
 
@@ -233,7 +240,9 @@ def resume_exploration(store, db, run, *, url, site_name, environment, previous_
 
 
 def end_task(store, db, run, status, outcome, reason):
-    """关闭任务并移除私有连接、临时凭据和页面副本，保留结果和有序步骤。"""
+    """清理临时现场，保留有冲突、失败或中断的恢复材料及已核实的结果。"""
+    store.release_restored(db, run)
+    db.execute("UPDATE exploration_runs SET test_context=NULL WHERE run_id=? AND test_context IS NOT NULL", (run,))
     db.execute("""UPDATE browser_tasks SET phase='done',outcome=?,handle=NULL,identity=NULL,observation=NULL,
                private_fields=NULL,actor_pid=NULL,actor_stamp=NULL WHERE run_id=?""", (outcome, run))
     db.execute("UPDATE runs SET kind=?,status='running' WHERE run_id=?",
@@ -241,12 +250,19 @@ def end_task(store, db, run, status, outcome, reason):
     store._finish(db, run, status, reason, None, None)
 
 
-def render_feedback(observation):
-    """把工作进程的实际等待时间及页面状态转成可公开的诊断，不以标题推断登录或失败。"""
+def render_feedback(observation, *, resumed=False):
+    """区分浏览器网络错误、等待脚本和真正渲染完成。跨次观察的计时包含工具调用间隔。"""
     render = observation.get("render", {})
     state = render.get("state")
     seconds = render.get("waited_seconds", 0)
+    if render.get("signal") == "network_error":
+        return f"原标签仍在，浏览器显示网络错误页。{render['failure']}。未读取错误页内容，不能据此判定登录结果。"
     if state in {"loading", "timed_out"}:
+        if render.get("signal") == "worker_pending":
+            detail = f"本机浏览器观察超时，已等待 {seconds} 秒（含调用间隔），原操作结果尚未核实。"
+            if state == "timed_out":
+                return detail + "可回复“继续”观察原窗口，或回复“结束等待”。"
+            return detail + "请在原运行用 observe 继续观察，不可重发操作。"
         if render.get("signal") == "human_verification":
             if state == "timed_out":
                 return f"原窗口仍在等待本人验证，已等待 {seconds} 秒。完成后回复“继续”可接着办理，也可回复“结束等待”。"
@@ -257,22 +273,54 @@ def render_feedback(observation):
             return f"已操作获取验证码，正在原表单等候可填写的验证码框（{seconds} 秒）。请用 observe 继续。"
         if render.get("signal") == "action_pending":
             if state == "timed_out":
-                return f"本次操作等了 {seconds} 秒仍未完成。原窗口已保留，可继续等待或结束等待。"
+                return f"本次操作等待计时已达 {seconds} 秒（含调用间隔），仍未观察到完成信号。原窗口已保留，可继续等待或结束等待。"
             return "本次操作仍在处理。请用 observe 等待原结果，不能重复提交或引用旧内容。"
         seen = "当前仅见加载提示" if render.get("signal") == "loading_indicator" else "尚未看到可操作控件或可读正文"
         if render.get("signal") == "main_pending":
             seen = "主内容还未出现，目前只有页面框架或标题"
+        if scripts := render.get("pending_scripts"):
+            seen += f"，主页面仍有 {scripts} 个脚本请求未结束"
+            if (responded := render.get("scripts_with_response")) is not None:
+                seen += f"（浏览器尚未报告响应头 {scripts - responded} 个，已报告响应头但传输未结束 {responded} 个）"
         if state == "timed_out":
-            return f"等待页面已达 {seconds} 秒，{seen}。已保留原窗口。可回复“继续”等待，或回复“结束等待”。"
-        return f"等待页面 {seconds} 秒，{seen}。请用 observe 继续在原窗口等待。"
-    if seconds and state == "ready":
-        return f"等待约 {seconds} 秒后已读到页面内容。"
+            return f"等待页面已达 {seconds} 秒（含调用间隔），{seen}。已保留原窗口。可回复“继续”等待，或回复“结束等待”。"
+        return f"等待页面 {seconds} 秒（含调用间隔），{seen}。请用 observe 继续在原窗口等待。"
+    if state == "ready" and render.get("signal") == "navigation":
+        return "工作台导航可操作，主区尚未出现。可按快照核实身份或打开菜单，不能据此判定主区功能。"
+    if state == "ready" and (seconds or resumed):
+        seen = {"interactive": "已观察到可交互页面", "content": "已读到页面内容",
+                "http_error": "已观察到主文档错误"}.get(render.get("signal"), "已取得新的页面观察")
+        # 异步操作结束后可能直接读到页面。零秒只说明渲染计时不足一秒，不能断言即时完成。
+        interval = f"前后观察跨度约 {seconds} 秒，含调用间隔，不代表页面响应耗时。" if seconds else ""
+        return f"等待结束，{seen}。{interval}"
     return None
 
 
-def save_render_progress(store, db, run, observation, paused):
-    """把可继续的加载状态与等待实耗一起写进运行历史，公开读取保留原有运行类型。"""
-    feedback = render_feedback(observation)
+def _record_document_error(store, db, run, render):
+    """测试运行只记一次相同的主文档状态码及页面信号，不把页面内容或地址写入诊断。"""
+    status = render.get("http_status")
+    if (render.get("state") != "ready" or render.get("http_scope", "main_document") != "main_document"
+            or not isinstance(status, int) or not 400 <= status <= 599):
+        return
+    signal = {"interactive": "页面仍可交互", "navigation": "导航可操作，主区尚未出现", "content": "页面仍有可读内容",
+              "http_error": "页面返回错误"}.get(render.get("signal"))
+    if not signal:
+        return
+    detail = f"主文档 HTTP {status}，{signal}。不能据此判断业务接口状态。"
+    # 单页应用每次读取都可能返回入口文档的同一状态码。重复观察不代表发生多次请求失败。
+    if db.execute("""SELECT 1 FROM exploration_runs WHERE run_id=? AND test_plan IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM steps WHERE run_id=? AND detail=?)""",
+                  (run, run, detail)).fetchone():
+        store._step(db, run, "read", detail, _utc_now())
+
+
+def save_render_progress(store, db, run, observation, paused, *, resumed=False):
+    """记录实际只读重进、主文档异常与等待，不能由导航是否成功推断业务用例结论。"""
+    if cause := observation.get("menu_retry") or observation.get("entry_reopen"):
+        stage = "菜单切换" if observation.get("menu_retry") else "打开入口"
+        store._step(db, run, "read", f"{stage}遇到{cause}，只读重进一次，未重复点击或提交。", _utc_now())
+    _record_document_error(store, db, run, observation.get("render", {}))
+    feedback = render_feedback(observation, resumed=resumed)
     if recovery := observation.get("tab_recovery"):
         notice = {"rejected": "未切换到不可用或其他来源的标签，已保留原页面。",
                   "restored": "原标签已关闭或来源改变，已找回本次任务的业务页面。",
@@ -289,7 +337,7 @@ def start_task(store, url=None, site_name=None, environment=None, login=False, n
                *, login_method=None, previous_run_id=None, account_label=None, account_ref=None,
                deployment_id=None, all_sites=False, site_names=None, mode="task", goal=None,
                max_steps=None, max_seconds=None, resume_run_id=None):
-    """为选定部署建立任务和探索预算，打开独立浏览器并按业务目标读取知识。"""
+    """创建独立浏览器。把探索与测试的原库、宿主和截止时刻传给本次进程，便于无人续办时收尾。"""
     step_limit, seconds = exploration_limits(mode, max_steps, max_seconds)
     goal = task_goal(goal)
     if resume_run_id is not None and (mode != "explore" or all_sites):
@@ -378,10 +426,12 @@ def start_task(store, url=None, site_name=None, environment=None, login=False, n
                     login_method, _seal({"label": label}, run + "/label") if label else None, bool(state),
                     _seal(supplied, run + "/identity") if supplied else None))
         deadline = (datetime.fromisoformat(_utc_now()) + timedelta(seconds=seconds)).isoformat(timespec="microseconds") if seconds else None
-        host_pid = os.getpid() if mode == "explore" else None
-        db.execute("""INSERT INTO exploration_runs(run_id,mode,goal,step_limit,deadline_at,resume_run_id,host_pid,host_stamp)
-                      VALUES(?,?,?,?,?,?,?,?)""", (run, mode, goal, step_limit, deadline, resume_run_id,
-                                                  host_pid, _process_stamp(host_pid) if host_pid else None))
+        host_pid = os.getpid() if step_limit else None
+        host_stamp = _process_stamp(host_pid) if host_pid else None
+        db.execute("""INSERT INTO exploration_runs(run_id,mode,goal,step_limit,deadline_at,resume_run_id,host_pid,
+                      host_stamp,test_plan) VALUES(?,?,?,?,?,?,?,?,?)""",
+                   (run, "task" if mode == "test" else mode, goal, step_limit, deadline, resume_run_id,
+                    host_pid, host_stamp, "{}" if mode == "test" else None))
         # 旧调用按明确点名的账号读取，目标导向任务在当前会话重新核对受保护页后才返回专属方法。
         knowledge = knowledge_store.load_methods(db, dep, account_id if mode == "task" and goal is None else None, goal)
         expectations = knowledge_store.load_expectations(db, dep, None, goal)
@@ -391,19 +441,29 @@ def start_task(store, url=None, site_name=None, environment=None, login=False, n
             browser.close_browser(orphan)
         private_values = identity or {}
         secrets = tuple(value for value in (label, private_values.get("username"), private_values.get("password")) if value)
-        handle, observation = browser.start_browser(address, storage_state=state, secrets=secrets, login_method=login_method,
-                                                    **({"explore": True} if mode == "explore" else {}))
+        options = {}
+        if step_limit:
+            options["explore" if mode == "explore" else "testing"] = True
+        require_binding = os.environ.get("WEBTEST_ATLAS_DSH_BINDING") == "1"
+        if step_limit or require_binding:
+            options["lifetime"] = {"database": str(store.db_path.absolute()), "run": run, "deadline": deadline,
+                                   "host_pid": host_pid, "host_stamp": host_stamp, "require_binding": require_binding}
+        handle, observation = browser.start_browser(address, storage_state=state, secrets=secrets,
+                                                    login_method=login_method, **options)
         paused = observation.get("render", {}).get("state") == "timed_out"
         with store._transaction() as db:
             db.execute("UPDATE browser_tasks SET phase=?,handle=?,observation=? WHERE run_id=?",
                        ("manual" if paused else "active", _seal(handle, run + "/browser"), _seal(observation, run + "/page"), run))
             db.execute("UPDATE runs SET owner_pid=?,owner_stamp=? WHERE run_id=?",
                        (handle["pid"], _process_stamp(handle["pid"]), run))
-            store._step(db, run, "read", "已打开入口" + ("，已读取所选范围内验证过的查询方法。" if knowledge else "。"), _utc_now())
+            opened = "已打开入口"
+            if retry := observation.get("entry_retry"):
+                opened += f"，首次{retry}，只读重试一次"
+            store._step(db, run, "read", opened + ("，已读取所选范围内验证过的查询方法。" if knowledge else "。"), _utc_now())
             if resume_run_id:
                 store._step(db, run, "read", "已从既有探索续查，重新打开站点：" + resume_run_id, _utc_now())
             status, feedback = save_render_progress(store, db, run, observation, paused)
-            progress = knowledge_store.exploration_progress(db, run)
+            progress = exploration_reply(db, run, {})
             resumed = prior_progress(db, run, None)
     except Exception as exc:
         if handle:
@@ -425,8 +485,7 @@ def start_task(store, url=None, site_name=None, environment=None, login=False, n
         result["waiting_for_render"] = True
     if feedback:
         result["reason"] = feedback
-    if progress is not None:
-        result["exploration"] = progress
+    result.update(progress)
     if resumed:
         result["resumed_from"] = resumed
     if expectations:
@@ -434,8 +493,8 @@ def start_task(store, url=None, site_name=None, environment=None, login=False, n
     return pending_stop(store, run) or result
 
 
-def claim_action(store, run, *, resend_code=False):
-    """一次只执行一个浏览器操作；中断后允许重新观察，重复提交私有输入另行确认。"""
+def claim_action(store, run, *, resend_code=False, revise_plan=False):
+    """一次只执行一个浏览器操作。修改待批计划仅暂时领取业务卡，不能消费或替换登录输入。"""
     with store._transaction() as db:
         row = task_row(db, run)
         if row["phase"] == "acting" and _owner_exited(row["actor_pid"], row["actor_stamp"]):
@@ -445,7 +504,10 @@ def claim_action(store, run, *, resend_code=False):
             else:
                 db.execute("UPDATE browser_tasks SET phase='active',private_fields=NULL WHERE run_id=?", (run,))
             row = task_row(db, run)
-        if row["phase"] == "input" and resend_code:
+        if row["phase"] == "input" and revise_plan:
+            if _unseal(row["private_fields"], run + "/fields").get("purpose") != "test_changes":
+                return row, None
+        elif row["phase"] == "input" and resend_code:
             # DSH 已核实原话明确要求重发。只在验证码卡等候时让这一次操作继续。
             waiting = _unseal(row["private_fields"], run + "/fields")
             if waiting.get("purpose") != "verification_code" or not waiting["can_resend"]:
@@ -670,20 +732,25 @@ def prepare_code_card(row, handle, refs, observation, evidence=None):
 
 
 def open_input_card(store, db, run, fields):
-    """浏览器暂停后，私有卡、运行状态及本次等待原因在同一事务中生效。"""
+    """浏览器暂停后，验证码、接收方或业务测试卡和等待原因在同一事务中生效。"""
     receiver = fields["purpose"] == "receiver"
     reason = ("检测到新接收方，请在当前对话的本机卡确认，原请求尚未发送。" if receiver else
               "请在当前对话的本机卡填写验证码，Atlas 将继续处理登录。")
+    testing = fields["purpose"] == "test_changes"
+    if testing:
+        reason = "功能计划已生成，尚未填写或提交。请在本机卡确认范围，选择后自动继续，无需再发消息。"
     db.execute("""UPDATE browser_tasks SET phase='input',private_fields=?,actor_pid=NULL,actor_stamp=NULL
                WHERE run_id=?""", (_seal(fields, run + "/fields"), run))
     db.execute("UPDATE runs SET kind='login',status='waiting',reason=? WHERE run_id=?", (reason, run))
     store._step(db, run, "waiting", reason, _utc_now())
     flag = "needs_receiver_confirmation" if receiver else "needs_verification_code"
+    if testing:
+        flag = "needs_test_confirmation"
     return {"run_id": run, "status": "waiting", "needs_account_input": True, flag: True, "reason": reason}
 
 
 def waiting_input_result(row):
-    """重复观察或尝试结案时交回已打开的同一张卡，保留宿主等待验证码的状态。"""
+    """重复观察或尝试结案时交回已打开的同一张卡，不重复授权或登记场景。"""
     fields = _unseal(row["private_fields"], row["run_id"] + "/fields")
     result = {"run_id": row["run_id"], "status": "waiting", "needs_account_input": True,
               "reason": "请在当前对话的本机卡补齐所需输入。"}
@@ -691,6 +758,8 @@ def waiting_input_result(row):
         result.update(needs_receiver_confirmation=True, reason="请在本机卡确认接收方，不要重复提交。")
     if fields.get("purpose") == "verification_code":
         result.update(needs_verification_code=True, reason="验证码卡已打开，请在当前对话的本机卡输入收到的验证码。")
+    if fields.get("purpose") == "test_changes":
+        result.update(needs_test_confirmation=True, reason="请在原本机卡核实写入和恢复范围。")
     return result
 
 
@@ -724,8 +793,8 @@ def login_transport_feedback(transport):
 
 
 def record_observation(store, row, observation, *, identity_action=None, executed_method=None, restored=False,
-                       resend_requested=False):
-    """替换本次可验证观察，长期动作只记录控件语义，避免保存输入值与临时引用。"""
+                       resend_requested=False, resumed=False):
+    """记录控件语义和恢复观察。测试动作前的条件和页面只在原任务内加密暂存。"""
     run = row["run_id"]
     if fields := observation.get("receiver_request"):
         if not row["session_id"] or row["login_origin"] != fields["source"]:
@@ -733,6 +802,8 @@ def record_observation(store, row, observation, *, identity_action=None, execute
         with store._transaction() as db:
             return open_input_card(store, db, run, fields)
     performed = observation.get("performed") or {}
+    # 操作前的快照只用于本机核对，不重复传给模型或保留在下一份观察里。
+    query_before = observation.pop("_query_before", None)
     transport = observation.get("login_transport") or observation.get("code_transport")
     submission = login_transport_feedback(transport) if transport else None
     if submission and observation.get("blocked_receiver"):
@@ -757,6 +828,9 @@ def record_observation(store, row, observation, *, identity_action=None, execute
     deferred = resend_requested and render.get("state") in {"loading", "timed_out"}
     with store._transaction() as db:
         actions = json.loads(row["actions"])
+        if not performed and submission and observation.get("login_transport"):
+            # 原提交已计入操作路径，迟到回执只补充一步观察，避免在报告中出现第二次登录。
+            store._step(db, run, "read", "原登录请求后续观察 · " + submission, _utc_now())
         if performed and performed.get("action") in {"hover", "click", "fill", "press", "select", "select_tab", "back", "scroll",
                                                      "submit_login", "send_code", "resend_code", "set_slider", "reopen_entry"}:
             semantic = {key: str(performed.get(key, ""))[:180] for key in ("action", "role", "name")}
@@ -771,8 +845,10 @@ def record_observation(store, row, observation, *, identity_action=None, execute
                 detail += f" · 请求 {request['method']} {request['path_template']} · HTTP {request['status']}"
             elif network.get("request_state") == "pending":
                 detail += " · 请求对应关系待核实"
-            store._step(db, run, "read", detail, _utc_now())
+            step = store._step(db, run, "read", detail, _utc_now())
             actions.append({**semantic, **network})
+            if query_before is not None:
+                query_testing.note_action(db, row, semantic["action"], query_before, observation, step, len(actions))
         db.execute("""UPDATE browser_tasks SET phase=?,observation=?,actions=?,actor_pid=NULL,
                    used_identity=CASE WHEN ? THEN 1 ELSE used_identity END,
                    actor_stamp=NULL,private_fields=?,executed_method=COALESCE(?,executed_method),
@@ -780,8 +856,9 @@ def record_observation(store, row, observation, *, identity_action=None, execute
                    ("manual" if paused else "active", _seal(observation, run + "/page"), json.dumps(actions, ensure_ascii=False), bool(identity_action),
                     row["private_fields"] if deferred else None, executed_method, bool(identity_action), restored, run))
         if fields:
+            _record_document_error(store, db, run, render)
             return open_input_card(store, db, run, fields)
-        status, feedback = save_render_progress(store, db, run, observation, paused)
+        status, feedback = save_render_progress(store, db, run, observation, paused, resumed=resumed)
         if otp.get("state") == "send_error":
             feedback = "页面提示“" + otp.get("reason", "获取验证码失败") + "”。请依据当前表单提示继续。"
             db.execute("UPDATE runs SET reason=? WHERE run_id=?", (feedback, run))
@@ -808,7 +885,7 @@ def record_observation(store, row, observation, *, identity_action=None, execute
 
 
 def handle_render_wait(store, row, handle, action):
-    """加载阶段只等原页面，不重放点击、凭据或提交。等满后由真人决定继续或结束。"""
+    """等待原页面，网络错误文档允许交回用户请求的切换或重开动作。不能重放点击、凭据或提交。"""
     if not row["observation"] or row["phase"] in {"input", "ready"}:
         return None
     previous = _unseal(row["observation"], row["run_id"] + "/page")
@@ -830,50 +907,181 @@ def handle_render_wait(store, row, handle, action):
         if previous.get("human_verification"):
             waiting["needs_human_verification"] = True
         return waiting
-    current = browser.wait_for_render(handle, restart=paused)
+    started = monotonic()
+    try:
+        current = browser.wait_for_render(handle, restart=paused)
+    except WorkerTimeout:
+        # 原工作进程可能仍在处理上次观察。不要沿用旧引用或把超时解释为窗口已关闭。
+        since = started if paused else previous.get("_worker_since", started)
+        seconds = int(monotonic() - since)
+        current = {"snapshot": "", "title": "", "tabs": [], "_worker_since": since,
+                   "render": {"signal": "worker_pending", "waited_seconds": seconds,
+                              "state": "timed_out" if seconds >= 120 else "loading"}}
+    if current.get("render", {}).get("signal") == "network_error" and action in {"select_tab", "reopen_entry"}:
+        # 加载过程中原标签已经变为浏览器错误文档，正常分支仍需核实预算、目标标签和提交状态。
+        return None
     # 已确认的重发遇到本人验证时，保留本机回执直到原窗口可以继续。
     receipt = _unseal(row["private_fields"], run + "/fields") if row["private_fields"] else {}
-    result = record_observation(store, row, current, resend_requested=receipt.get("receipt") == "resend")
+    result = record_observation(store, row, current, resend_requested=receipt.get("receipt") == "resend", resumed=True)
     page = result.get("observation", {})
-    if (page.get("render", {}).get("state") == "ready" and page.get("otp_input", {}).get("state") != "send_error"
+    page.pop("_worker_since", None)
+    if (page.get("render", {}).get("state") == "ready" and page["render"].get("signal") != "network_error"
+            and page.get("otp_input", {}).get("state") != "send_error"
             and not result.get("code_resend_requested") and action not in {"observe", "continue_render"}):
         result["reason"] = "页面已就绪。请根据这次观察的正文和控件继续原任务。"
     return result
 
 
-def exploration_end(store, run, outcome):
-    """结束探索并关闭窗口。停止遇到已在执行的动作时只登记停止请求，由该动作收尾。"""
+def _finish_exploration(store, db, run, state, outcome):
+    """在同一事务内记录终态和原有用例结果。宿主与空闲工作进程共用，不在锁内连接浏览器。"""
     reasons = {"explored": "已结束探索，发现和证据可按原运行编号查看。",
                "exploration_budget": "探索已达到步数或时间预算，已有发现和证据已保留。",
                "exploration_stopped": "已停止探索，已有发现和证据已保留。"}
+    if state["stop_requested"]:
+        outcome = "exploration_stopped"
+    elif outcome == "explored" and exploration_exhausted(state):
+        outcome = "exploration_budget"
+    if state["test_plan"] is not None:
+        report = query_testing.test_report(db, run)
+        if outcome == "tested" and (not report["cases"] or report["pending"]):
+            if not exploration_exhausted(state):
+                raise SiteConfigError("请先登记计划并逐项核对，不能省略阻塞或未判定的场景。")
+            outcome = "exploration_budget"
+        outcome = {"exploration_stopped": "test_stopped", "exploration_budget": "test_budget"}.get(outcome, outcome)
+        reasons[outcome] = {"tested": "测试结束", "test_stopped": "测试已停止",
+                            "test_budget": "测试已达预算上限"}[outcome] + "。" + summary_text(report)
+    if outcome not in ("explored", "tested"):
+        db.execute("UPDATE exploration_runs SET stop_reason=? WHERE run_id=?", (reasons[outcome], run))
+    end_task(store, db, run, "read", outcome, reasons[outcome])
+
+
+def worker_finished(lifetime):
+    """空闲时检查本次 DSH 接管、绝对期限和宿主。只结清自己持有的运行，不向自己发送关闭请求。"""
+    host_exited = lifetime["host_pid"] and _owner_exited(lifetime["host_pid"], lifetime["host_stamp"])
+    check_binding = "bind_by" in lifetime and monotonic() >= lifetime["bind_by"]
+    if not host_exited and not check_binding and (not lifetime["deadline"] or _utc_now() < lifetime["deadline"]):
+        return False
+    run = lifetime["run"]
+    try:
+        store = Store(lifetime["database"], initialize=False)
+        with store._transaction() as db:
+            owner = db.execute("""SELECT run_id,kind,owner_pid,owner_stamp,finished_at FROM runs
+                                WHERE run_id=?""", (run,)).fetchone()
+            state = exploration_row(db, run)
+            if (not owner or not state or state["host_pid"] != lifetime["host_pid"]
+                    or state["host_stamp"] != lifetime["host_stamp"]):
+                return True
+            if owner["finished_at"]:
+                # 宿主先提交终态再发送 close，留出一次连接的时间，避免把正常结案误报为浏览器中断。
+                return datetime.fromisoformat(_utc_now()) >= datetime.fromisoformat(owner["finished_at"]) + timedelta(seconds=4)
+            row = task_row(db, run)
+            if row["phase"] == "opening":
+                # 首次加载期间运行仍归创建者。它尚未拿到工作进程的私有连接，不能提前释放窗口。
+                if not host_exited:
+                    return False
+                if (owner["owner_pid"], owner["owner_stamp"]) != (state["host_pid"], state["host_stamp"]):
+                    return True
+            elif owner["owner_pid"] != os.getpid() or _owner_exited(os.getpid(), owner["owner_stamp"]):
+                return True
+            if row["phase"] == "acting" and row["actor_pid"] and not _owner_exited(row["actor_pid"], row["actor_stamp"]):
+                # 一步可能涉及多次本机调用。先让操作者保存已返回的回执、截图和恢复结果。
+                return False
+            if host_exited:
+                return store._recover_interruption(db, owner)
+            if check_binding:
+                # 开页中归档时，DSH 可能直接取消工具结果，此时宿主没有运行号可供追认。
+                if not row["session_id"]:
+                    reason = "打开入口后未收到 DSH 会话绑定，已停止本次任务。"
+                    if state["step_limit"]:
+                        store._step(db, run, "read", reason, _utc_now())
+                        _finish_exploration(store, db, run, state, "exploration_stopped")
+                    else:
+                        end_task(store, db, run, "blocked", "skipped", reason)
+                    return True
+                del lifetime["bind_by"]
+            if not state["deadline_at"] or _utc_now() < state["deadline_at"]:
+                return False
+            _finish_exploration(store, db, run, state, "exploration_budget")
+            return True
+    except sqlite3.OperationalError as exc:
+        # 临时库锁不能让刚被 DSH 接管的浏览器误退出，下一次空闲检查再核对。
+        if getattr(exc, "sqlite_errorcode", None) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            return False
+        return True
+    except (OSError, sqlite3.DatabaseError):
+        # 原库消失或不可写时仍释放已过期的窗口。宿主可按进程创建时间补记中断，不另建库。
+        return True
+
+
+def exploration_end(store, run, outcome):
+    """宿主停止或结案时先保留在途操作，空闲时提交终态后再关闭浏览器。"""
     handle = None
     with store._transaction() as db:
         row = task_row(db, run)
         state = exploration_row(db, run)
-        if not state or state["mode"] != "explore":
+        if not state or not state["step_limit"]:
             raise SiteConfigError("这次运行没有启用探索。")
+        testing = state["test_plan"] is not None
+        if (outcome == "tested" and not testing) or (testing and outcome == "explored"):
+            raise SiteConfigError("请按实际运行类型分别使用 finish_tests 或 finish_exploration。")
         if row["phase"] in {"acting", "opening"}:
             if outcome == "exploration_stopped":
-                reason = "已请求停止探索，正在等当前一步结束。"
+                reason = "已请求停止，正在等当前一步结束。"
                 db.execute("UPDATE exploration_runs SET stop_requested=1,stop_reason=? WHERE run_id=?", (reason, run))
                 return exploration_reply(db, run, {"run_id": run, "status": "running", "reason": reason})
             raise SiteConfigError("当前一步仍在执行，请等结束后再结案。")
         if row["phase"] != "done":
             handle = _unseal(row["handle"], run + "/browser") if row["handle"] else None
-            if state["stop_requested"]:
-                outcome = "exploration_stopped"
-            elif outcome == "explored" and exploration_exhausted(state):
-                outcome = "exploration_budget"
-            if outcome != "explored":
-                db.execute("UPDATE exploration_runs SET stop_reason=? WHERE run_id=?", (reasons[outcome], run))
-            end_task(store, db, run, "read", outcome, reasons[outcome])
+            _finish_exploration(store, db, run, state, outcome)
+    if handle:
+        browser.close_browser(handle)
+    return store.get(run)
+
+
+def dispose_session(store, session, disposed_at):
+    """仅接收 DSH 宿主的销毁事件。先为所属运行一起请求停止，再在事务外逐一关闭闲置窗口。"""
+    if not isinstance(session, str) or not re.fullmatch(r"[\w-]{1,128}", session):
+        raise SiteConfigError("会话标识无效。")
+    if type(disposed_at) is not int or not 0 < disposed_at <= int(datetime.now(timezone.utc).timestamp() * 1000):
+        raise SiteConfigError("会话结束时间无效。")
+    # Node 记录毫秒，本机库使用微秒。延迟到达的通知不能影响之后重开同一会话的新运行。
+    cutoff = datetime.fromtimestamp((disposed_at + 1) / 1000, timezone.utc).isoformat(timespec="microseconds")
+    with store._transaction() as db:
+        runs = db.execute("""SELECT run_id FROM browser_tasks JOIN runs USING(run_id)
+                           JOIN exploration_runs USING(run_id)
+                           WHERE session_id=? AND phase!='done' AND finished_at IS NULL AND started_at<?""",
+                          (session, cutoff)).fetchall()
+        db.executemany("""UPDATE exploration_runs SET stop_requested=1,stop_reason='会话已关闭，等待当前操作结束。'
+                        WHERE run_id=? AND stop_requested=0""", runs)
+    failed = False
+    for (run,) in runs:
+        try:
+            pending_stop(store, run)
+        except browser.BrowserTaskError:
+            # 运行已结案但连接可能先断。仍要处理同一会话中其余的窗口。
+            failed = True
+    if failed:
+        raise SiteConfigError("部分浏览器未确认关闭，请核实运行记录。")
+    return {"status": "closed", "count": len(runs)}
+
+
+def _close_disposed_task(store, run):
+    """普通登录和浏览没有探索预算。仅在原会话已请求停止且没有在途动作时结案。"""
+    with store._transaction() as db:
+        row = task_row(db, run)
+        state = exploration_row(db, run)
+        if (row["phase"] in {"acting", "opening", "done"} or not row["session_id"]
+                or not state or not state["stop_requested"] or state["step_limit"]):
+            return None
+        handle = _unseal(row["handle"], run + "/browser") if row["handle"] else None
+        end_task(store, db, run, "blocked", "skipped", "所属会话已关闭，浏览器任务已停止。")
     if handle:
         browser.close_browser(handle)
     return store.get(run)
 
 
 def pending_stop(store, run):
-    """动作结束后执行在途停止。最后一步的结果仍能保存，但不能发出无法使用的卡。"""
+    """动作结束后处理预算、用户停止和会话销毁。先保留本步结果，再关闭原浏览器。"""
     with store._transaction(mode="ro") as db:
         state = exploration_row(db, run)
         if not exploration_unavailable(state):
@@ -887,26 +1095,38 @@ def pending_stop(store, run):
             reason = "exploration_budget"
         else:
             return None
+    if state["step_limit"] is None:
+        return _close_disposed_task(store, run)
     return exploration_end(store, run, reason)
 
 
 def count_exploration_action(store, row, action, ref, tab):
-    """在浏览器动作前扣减预算，重复导航按页面和控件语义限制；调取进度不会耗用预算。"""
+    """禁止用普通浏览动作绕过表单只读和授权范围。查询可重访独立场景，探索限制重复导航。"""
     run = row["run_id"]
     with store._transaction() as db:
         state = exploration_row(db, run)
-        if not state or state["mode"] != "explore":
+        if not state or state["step_limit"] is None:
             return None
         if state["stop_requested"]:
             return "exploration_stopped"
         if exploration_exhausted(state):
             return "exploration_budget"
+        if state["test_plan"] is not None and action != "observe":
+            cases = json.loads(state["test_plan"]).get("scenarios", [])
+            checked = db.execute("SELECT COUNT(*) FROM query_results WHERE run_id=? AND reassesses IS NULL",
+                                 (run,)).fetchone()[0]
+            if cases and checked == len(cases):
+                raise SiteConfigError("全部场景均已记录，请直接 finish_tests。用户补充其他场景时先用 plan_tests 调整。")
+            if cases and cases[0]["kind"] == "form":
+                raise SiteConfigError("当前计划只核对表单展示，请直接用 check_test，不要点击、填值或提交。")
+            if cases and cases[0]["kind"] == "function":
+                raise SiteConfigError("功能计划只能由 check_test 核对，不能另行填写、换身份或代为点击。")
         observation = _unseal(row["observation"], run + "/page") if row["observation"] else {}
         visits = json.loads(state["visits"])
         # 只限制打开同一个页面或固定导航控件，不限制带新条件再次执行已证实的查询按钮。
         label = next((line.split("[ref=", 1)[0].strip() for line in observation.get("snapshot", "").splitlines()
                       if ref and "[ref=" + ref + "]" in line), "")
-        if (action in {"back", "reopen_entry", "select_tab"} or action == "click"
+        if state["mode"] == "explore" and (action in {"back", "reopen_entry", "select_tab"} or action == "click"
                 and label.startswith(("- link ", "- tab ", "- menuitem "))):
             origin = str(observation.get("navigation_key") or observation.get("title", ""))
             key = hashlib.sha256(json.dumps((origin, action, label, tab)).encode()).hexdigest()
@@ -999,6 +1219,8 @@ def reuse_method(store, row, method_id):
         method = knowledge_store.get_method(db, row["deployment_id"], account, method_id)
         if not state or not method:
             raise SiteConfigError("当前部署和已核实身份找不到这个已验证方法。请从本次可见的方法中选择。")
+        if state["test_plan"] and (plan := json.loads(state["test_plan"])) and not knowledge_store.same_operation(method, plan):
+            raise SiteConfigError("所选方法与已登记的测试模块或操作不一致。")
         if state["reused_method_id"] != method_id:
             db.execute("UPDATE exploration_runs SET reused_method_id=?,action_start=? WHERE run_id=?",
                        (method_id, len(json.loads(row["actions"])), run))
@@ -1007,27 +1229,73 @@ def reuse_method(store, row, method_id):
                                           "observation": _unseal(row["observation"], run + "/page")})
 
 
+def _test_step(store, row, handle, action, plan, scenario, issue, value, capture, functional):
+    """查询按实际动作断言，业务计划由执行端核对授权及重读结果，不接受模型传入判定。"""
+    if row["phase"] != "active" or not row["observation"]:
+        raise SiteConfigError("请先完成当前身份或页面等待，再核对测试场景。")
+    observation, changed = live_observation(row, handle)
+    if changed or observation.get("query_view", {}).get("busy"):
+        return record_observation(store, row, observation)
+    with store._transaction(mode="ro") as db:
+        selected = db.execute("SELECT 1 FROM functional_runs WHERE run_id=?", (row["run_id"],)).fetchone()
+    if action == "plan_function":
+        result = functional_tests.register(store, row, handle, functional, observation)
+    elif action == "check_test" and selected:
+        if issue or value or plan or functional:
+            raise SiteConfigError("功能判定来自实际执行，请仅传 scenario 或直接 check_test。")
+        result = functional_tests.check(store, row, handle, observation, scenario, capture)
+    elif action == "plan_tests":
+        if not plan:
+            raise SiteConfigError("请传入 plan，包括 module、operation 和 scenarios。")
+        if not browser.call_worker(handle, "safe_plan", plan=plan):
+            raise SiteConfigError("测试计划含当前身份或会话信息，请改用非敏感条件。")
+        result = query_testing.save_plan(store, row, plan, observation)
+    else:
+        def screenshot(allowed=None, *, field=None):
+            """只在原浏览器内取脱敏的证据局部，截图失败仍保留已核对的文字。"""
+            try:
+                if field:
+                    return browser.call_worker(handle, "field_photo", label=field)
+                return browser.call_worker(handle, "evidence_image", allowed=allowed) if allowed else None
+            except browser.BrowserTaskError:
+                return None
+
+        reason = browser.clean_method(handle, value) if issue and value else None
+        result = query_testing.record_case(store, row, observation, scenario, issue, reason, capture, screenshot)
+    with store._transaction() as db:
+        _record_document_error(store, db, row["run_id"], observation.get("render", {}))
+        db.execute("UPDATE browser_tasks SET observation=? WHERE run_id=?",
+                   (_seal(observation, row["run_id"] + "/page"), row["run_id"]))
+    return result
+
+
 def step_task(store, run, action, ref=None, value=None, tab=None, username_ref=None, password_ref=None, environment=None,
-              *, method_refs=None, code_refs=None, discovery=None, method_id=None):
-    """在当前运行串行办理探索控制或浏览器动作，并公开已写入的进度。"""
-    if action not in {"stop_exploration", "finish_exploration"} and (stopped := pending_stop(store, run)):
+              *, method_refs=None, code_refs=None, discovery=None, method_id=None, plan=None, scenario=None,
+              issue=None, capture=False, functional=None):
+    """串行办理探索、查询及功能测试。仅接受本次授权范围内的真实操作，保留真人停止。"""
+    if action not in {"stop_exploration", "stop_tests", "finish_exploration", "finish_tests"} and (stopped := pending_stop(store, run)):
         return stopped
-    if action == "finish_exploration":
+    if action in {"finish_exploration", "finish_tests"}:
         # 模型可能在看到标题时就试图结案。与普通任务一样先解决未完成的加载，真人停止始终有效。
         with store._transaction(mode="ro") as db:
             row = task_row(db, run)
             state = exploration_row(db, run)
             pending = (row and row["phase"] in {"active", "manual"} and row["observation"] and state
-                       and state["mode"] == "explore" and not state["stop_requested"] and not exploration_exhausted(state)
+                       and state["step_limit"] and not state["stop_requested"] and not exploration_exhausted(state)
                        and _unseal(row["observation"], run + "/page").get("render", {}).get("state") in {"loading", "timed_out"})
         if pending:
             return step_task(store, run, "observe")
-        return exploration_end(store, run, "explored")
-    if action == "stop_exploration":
+        return exploration_end(store, run, "tested" if action == "finish_tests" else "explored")
+    if action in {"stop_exploration", "stop_tests"}:
+        with store._transaction(mode="ro") as db:
+            state = exploration_row(db, run)
+            if state and (state["test_plan"] is not None) != (action == "stop_tests"):
+                raise SiteConfigError("请核对要停止的任务类型和原运行编号。")
         return exploration_end(store, run, "exploration_stopped")
     try:
         result = _step_task(store, run, action, ref, value, tab, username_ref, password_ref, environment,
-                            method_refs=method_refs, code_refs=code_refs, discovery=discovery, method_id=method_id)
+                            method_refs=method_refs, code_refs=code_refs, discovery=discovery, method_id=method_id,
+                            plan=plan, scenario=scenario, issue=issue, capture=capture, functional=functional)
     except (browser.BrowserTaskError, SiteConfigError):
         if stopped := pending_stop(store, run):
             return stopped
@@ -1042,24 +1310,46 @@ def step_task(store, run, action, ref=None, value=None, tab=None, username_ref=N
 
 
 def _step_task(store, run, action, ref, value, tab, username_ref, password_ref, environment, *,
-               method_refs, code_refs, discovery, method_id):
-    """领取一次动作权限并据真实页面执行，最后按是否完成动作恢复原阶段。"""
-    row, handle = claim_action(store, run, resend_code=action == "resend_code")
+               method_refs, code_refs, discovery, method_id, plan, scenario, issue, capture, functional):
+    """独占本次操作。业务卡回执只唤醒原任务，不能按账号卡消费，也不能扩大提交权限。"""
+    row, handle = claim_action(store, run, resend_code=action == "resend_code", revise_plan=action == "plan_function")
     if handle is None:
         if row["phase"] == "input":
             return waiting_input_result(row)
         return store.get(run)
     fallback_phase = "input" if row["phase"] == "input" else "active"
     try:
+        if row["phase"] == "input" and action == "plan_function":
+            # 旧卡在新计划成功登记时才失效，参数不合法时仍可回到原卡。
+            row["phase"] = "active"
+            result = _test_step(store, row, handle, action, plan, scenario, issue, value, capture, functional)
+            if result.get("permission") not in (None, "ask"):
+                fallback_phase = "active"
+            return result
         if row["phase"] == "manual":
             fallback_phase = "manual"
         pending = handle_render_wait(store, row, handle, action)
         if pending is not None:
             return pending
+        if row["phase"] == "ready" and row["private_fields"]:
+            card = _unseal(row["private_fields"], run + "/fields")
+            if card.get("purpose") == "test_changes":
+                if action not in ("check_test", "observe"):
+                    fallback_phase = "ready"
+                    raise SiteConfigError("本机已完成本次选择，请直接 check_test。")
+                with store._transaction() as db:
+                    db.execute("UPDATE browser_tasks SET private_fields=NULL WHERE run_id=?", (run,))
+                    if card.get("receipt") == "test_review":
+                        _, scope = functional_tests.access.private_state(db, run)
+                        functional = scope["spec"]
+                row["phase"] = "active"
+                action = "plan_function" if card.get("receipt") == "test_review" else "check_test"
         if action == "checkpoint":
             return knowledge_proof(store, row, handle, discovery, method_id)
         if action == "use_method":
             return reuse_method(store, row, method_id)
+        if action in ("plan_tests", "check_test", "plan_function"):
+            return _test_step(store, row, handle, action, plan, scenario, issue, value, capture, functional)
         ending = count_exploration_action(store, row, action, ref, tab)
         if ending:
             return {"exploration_end": ending}
@@ -1176,8 +1466,8 @@ def _step_task(store, run, action, ref, value, tab, username_ref, password_ref, 
 
 
 def finish_task(store, run, outcome, evidence, method=None, auth_evidence=None, auth_unconfirmed=None):
-    """用最近页面的实际证据结案，只将成功走通的只读查询按访问身份保存给新任务。"""
-    statuses = {"found": "read", "empty": "read", "denied": "blocked", "invalid_credentials": "blocked", "mismatch": "blocked",
+    """普通任务按实际证据结案。检查期间关闭会话时，等本步归还执行权后再停止。"""
+    statuses = {"found": "read", "empty": "read", "denied": "blocked", "invalid_credentials": "blocked", "mismatch": "read",
                 "authenticated": "authenticated", "blocked": "blocked"}
     if outcome not in statuses:
         raise SiteConfigError("请选择实际查询或登录结果。")
@@ -1186,6 +1476,10 @@ def finish_task(store, run, outcome, evidence, method=None, auth_evidence=None, 
         raise SiteConfigError("无法核实登录时请单独说明原因，最多 400 字。")
     if stopped := pending_stop(store, run):
         return stopped
+    with store._transaction(mode="ro") as db:
+        state = exploration_row(db, run)
+        if state and state["test_plan"] is not None and task_row(db, run)["phase"] != "done":
+            raise SiteConfigError("这是查询测试，请用 check_test 逐项记录，再用 finish_tests 汇总。")
     row, handle = claim_action(store, run)
     if handle is None:
         if row["phase"] == "input":
@@ -1276,4 +1570,5 @@ def finish_task(store, run, outcome, evidence, method=None, auth_evidence=None, 
             with store._transaction() as db:
                 db.execute("""UPDATE browser_tasks SET phase=?,actor_pid=NULL,actor_stamp=NULL
                            WHERE run_id=? AND phase='acting' AND claim_token=?""", (row["phase"], run, row["claim_token"]))
+            pending_stop(store, run)
     return store.get(run)
